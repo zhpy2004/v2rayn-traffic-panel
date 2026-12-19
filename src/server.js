@@ -40,6 +40,37 @@ const relay = new TrafficRelay({
 const runAsync = promisify(execFile);
 let geositeResolved = '';
 
+// 系统代理 / 上游 / V2RayN 状态缓存：多个客户端（面板、托盘、悬浮球）轮询时
+// 不必每次都 spawn reg.exe / tasklist.exe，否则进程创建会把事件循环拖死。
+const live = { at: 0, proxy: null, upstream: false, v2rayN: false, refreshing: null };
+
+async function refreshLive(maxAgeMs = 2000) {
+  if (live.proxy && Date.now() - live.at < maxAgeMs) return live;
+  if (live.refreshing) {
+    await live.refreshing;
+    return live;
+  }
+  live.refreshing = (async () => {
+    try {
+      const [proxy, upstream, v2rayN] = await Promise.all([
+        readSystemProxy(),
+        probeUpstream(),
+        isV2RayNRunning(),
+      ]);
+      live.proxy = proxy;
+      live.upstream = upstream;
+      live.v2rayN = v2rayN;
+      live.at = Date.now();
+    } catch {
+      /* 保留旧值 */
+    } finally {
+      live.refreshing = null;
+    }
+  })();
+  await live.refreshing;
+  return live;
+}
+
 /** 定位 geosite.dat：设置里的路径 > 环境变量 > 项目 data/ > V2RayN 安装目录 */
 async function resolveGeositePath(settings) {
   const candidates = [];
@@ -145,9 +176,11 @@ async function buildOverview() {
   const today = localDay();
   const monthTotals = store.totals(month);
   const todayTotals = store.totals(today);
-  const proxy = await readSystemProxy();
+  await refreshLive();
+  const proxy = live.proxy ?? { enabled: false, server: '', override: '', autoConfig: '' };
   const captured = Boolean(store.meta.get('proxy.original'));
-  const [reachable, v2rayN] = await Promise.all([probeUpstream(), isV2RayNRunning()]);
+  const reachable = live.upstream;
+  const v2rayN = live.v2rayN;
   const relayTarget = `127.0.0.1:${config.relayPort}`;
 
   return {
@@ -242,6 +275,11 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
   const { pathname } = url;
 
   try {
+    // 轻量健康检查：不碰注册表、不 spawn 进程，看护进程用它判断面板是否还活着
+    if (pathname === '/api/health' && req.method === 'GET') {
+      return json(res, { ok: true, pid: process.pid, uptime: Math.round(process.uptime()) });
+    }
+
     if (pathname === '/api/overview' && req.method === 'GET') {
       return json(res, await buildOverview());
     }

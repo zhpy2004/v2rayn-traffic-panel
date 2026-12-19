@@ -50,7 +50,9 @@ function isProcessRunning() {
 
 async function probePanel(timeout = 1200) {
   try {
-    const res = await fetch(`http://127.0.0.1:${PANEL_PORT}/api/overview`, {
+    // 用轻量健康检查，不要用 /api/overview：后者要读注册表 + 探测进程，
+    // 面板慢的时候会被看护自己打爆。
+    const res = await fetch(`http://127.0.0.1:${PANEL_PORT}/api/health`, {
       signal: AbortSignal.timeout(timeout),
     });
     return res.ok;
@@ -142,28 +144,72 @@ async function setProxy(action, reason) {
   }
 }
 
+/** 连续无响应时强制结束卡死的面板，否则它会一直占着 8787/10810 */
+async function killStuckPanel(reason) {
+  const pid = readPanelPid();
+  if (!pid || !isAlive(pid)) return false;
+  try {
+    process.kill(pid);
+    log(`强制结束无响应面板 pid=${pid}（${reason}）`);
+    await sleep(600);
+    return true;
+  } catch (err) {
+    log(`结束面板失败 pid=${pid}：${err.message}`);
+    return false;
+  }
+}
+
 async function tick(state) {
   const running = await isProcessRunning();
   const up = await probePanel();
 
-  // 面板常驻：即使 V2RayN 没开，10810 也要在监听，命令行才能"永远指向它"
-  if (!up) {
-    const started = await startPanel();
-    if (started) {
-      if (running) await setProxy('apply', '面板已启动，接管系统代理');
-      else await setProxy('disable', '面板已启动，V2RayN 未运行，系统代理关闭');
+  if (up) {
+    state.failCount = 0;
+    state.startFailures = 0;
+    // V2RayN 启动/退出时切换系统代理；面板和端口保持不动
+    if (running && state.running !== true) {
+      await setProxy('apply', 'V2RayN 已启动，接管系统代理');
+    } else if (!running && state.running === true) {
+      await setProxy('disable', 'V2RayN 已退出，系统改为直连（10810 仍可用）');
     }
-    return { running, up: true };
+    return { ...state, running, up: true };
   }
 
-  // V2RayN 启动/退出时切换系统代理；面板和端口保持不动
-  if (running && state.running !== true) {
-    await setProxy('apply', 'V2RayN 已启动，接管系统代理');
-  } else if (!running && state.running === true) {
-    await setProxy('disable', 'V2RayN 已退出，系统改为直连（10810 仍可用）');
+  state.failCount = (state.failCount ?? 0) + 1;
+
+  // 连续 3 次失败 → 面板大概率卡死，结束进程后重启
+  if (state.failCount >= 3) {
+    const killed = await killStuckPanel('连续 3 次健康检查失败');
+    state.failCount = 0;
+    if (killed) {
+      // 卡死进程已清掉，立即重试，不必等退避
+      state.startFailures = 0;
+      state.lastStartAt = 0;
+    }
   }
 
-  return { running, up };
+  // 重启退避：2s, 4s, 8s, 16s, 32s, 60s 上限，避免每 2 秒拉起一个面板把机器拖死
+  const now = Date.now();
+  const backoff = Math.min(60_000, 2000 * 2 ** Math.min(state.startFailures ?? 0, 5));
+  if (now - (state.lastStartAt ?? 0) < backoff) {
+    return { ...state, running, up: false };
+  }
+  state.lastStartAt = now;
+
+  const started = await startPanel();
+  if (started) {
+    state.startFailures = 0;
+    state.failCount = 0;
+    // 面板常驻：即使 V2RayN 没开，10810 也要在监听，命令行才能"永远指向它"
+    if (running) await setProxy('apply', '面板已启动，接管系统代理');
+    else await setProxy('disable', '面板已启动，V2RayN 未运行，系统代理关闭');
+    return { ...state, running, up: true };
+  }
+
+  state.startFailures = (state.startFailures ?? 0) + 1;
+  const next = Math.min(60_000, 2000 * 2 ** Math.min(state.startFailures, 5)) / 1000;
+  log(`面板启动失败（第 ${state.startFailures} 次），${next}s 后重试`);
+  return { ...state, running, up: false };
 }
 
 /** 托盘是否还活着（进程在不在） */
@@ -261,17 +307,21 @@ async function main() {
   await ensureBall();
 
   let ticks = 0;
+  let busy = false;
   setInterval(async () => {
-    if (stopping) return;
-    ticks += 1;
-    if (ticks % 15 === 0) {
-      ensureTray();
-      await ensureBall();
-    }
+    if (stopping || busy) return;
+    busy = true;
     try {
+      ticks += 1;
+      if (ticks % 15 === 0) {
+        ensureTray();
+        await ensureBall();
+      }
       state = await tick(state);
     } catch (err) {
       log(`轮询异常：${err.message}`);
+    } finally {
+      busy = false;
     }
   }, INTERVAL);
 }

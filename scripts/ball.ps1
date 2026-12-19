@@ -422,42 +422,71 @@ $miHide.add_Click({ Hide-Ball })
 $form.ContextMenuStrip = $menu
 
 # ---------------- 数据轮询 ----------------
+function Apply-State($r) {
+    $script:state.online = $true
+    $script:state.down = [double]$r.speed.down
+    $script:state.up = [double]$r.speed.up
+    $script:state.active = [long]$r.speed.active
+    $script:state.today = [double]$r.today.total
+    $script:state.month = [double]$r.month.total
+    $script:state.dailyLimit = [double]$r.settings.dailyLimit
+    $script:state.monthlyLimit = [double]$r.settings.monthlyLimit
+    $script:state.dailyRatio = if ($script:state.dailyLimit -gt 0) { [Math]::Min($script:state.today / $script:state.dailyLimit, 1.0) } else { 0 }
+    $script:state.alertDaily = [bool]$r.alerts.daily
+    $script:state.alertMonthly = [bool]$r.alerts.monthly
+
+    if (-not [bool]$r.settings.ballEnabled) {
+        if (Test-Path $pidFile) { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }
+        [System.Windows.Forms.Application]::Exit()
+        return
+    }
+
+    $key = Get-AppearanceKey $r.settings
+    if ($key -ne $script:appliedKey -and $r.settings.ballAppearance) {
+        Apply-Appearance $r.settings
+    }
+}
+
 function Fetch-State {
     try {
         $r = Invoke-RestMethod -Uri "$apiBase/api/ball" -TimeoutSec 1
-        $script:state.online = $true
-        $script:state.down = [double]$r.speed.down
-        $script:state.up = [double]$r.speed.up
-        $script:state.active = [int]$r.speed.active
-        $script:state.today = [double]$r.today.total
-        $script:state.month = [double]$r.month.total
-        $script:state.dailyLimit = [double]$r.settings.dailyLimit
-        $script:state.monthlyLimit = [double]$r.settings.monthlyLimit
-        $script:state.dailyRatio = if ($script:state.dailyLimit -gt 0) { [Math]::Min($script:state.today / $script:state.dailyLimit, 1.0) } else { 0 }
-        $script:state.alertDaily = [bool]$r.alerts.daily
-        $script:state.alertMonthly = [bool]$r.alerts.monthly
-
-        if (-not [bool]$r.settings.ballEnabled) {
-            if (Test-Path $pidFile) { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }
-            [System.Windows.Forms.Application]::Exit()
-            return
-        }
-
-        $key = Get-AppearanceKey $r.settings
-        if ($key -ne $script:appliedKey -and $r.settings.ballAppearance) {
-            Apply-Appearance $r.settings
-        }
+        Apply-State $r
     } catch {
         $script:state.online = $false
     }
 }
 
+# 异步轮询：面板卡死时不能阻塞 UI 线程（否则悬浮球拖不动、窗口无响应）
+$script:httpClient = $null
+$script:stateTask = $null
+function Start-AsyncState {
+    if ($script:stateTask -and -not $script:stateTask.IsCompleted) { return }
+    try {
+        if (-not $script:httpClient) {
+            Add-Type -AssemblyName System.Net.Http -ErrorAction SilentlyContinue
+            $script:httpClient = New-Object System.Net.Http.HttpClient
+            $script:httpClient.Timeout = [TimeSpan]::FromSeconds(2)
+        }
+        $script:stateTask = $script:httpClient.GetStringAsync("$apiBase/api/ball")
+    } catch {
+        $script:stateTask = $null
+    }
+}
+function Apply-AsyncState {
+    $t = $script:stateTask
+    if (-not $t -or -not $t.IsCompleted) { return }
+    $script:stateTask = $null
+    if ($t.IsFaulted -or $t.IsCanceled) { $script:state.online = $false; return }
+    try { Apply-State ($t.Result | ConvertFrom-Json) } catch { $script:state.online = $false }
+}
+
 $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 1000
 $timer.add_Tick({
-    $before = "{0}|{1}|{2}|{3}|{4}" -f [int]$script:state.down, [int]$script:state.today, $script:state.alertDaily, $script:state.online, $script:state.dailyRatio
-    Fetch-State
-    $after = "{0}|{1}|{2}|{3}|{4}" -f [int]$script:state.down, [int]$script:state.today, $script:state.alertDaily, $script:state.online, $script:state.dailyRatio
+    $before = "{0}|{1}|{2}|{3}|{4}" -f [long]$script:state.down, [long]$script:state.today, $script:state.alertDaily, $script:state.online, $script:state.dailyRatio
+    Apply-AsyncState
+    Start-AsyncState
+    $after = "{0}|{1}|{2}|{3}|{4}" -f [long]$script:state.down, [long]$script:state.today, $script:state.alertDaily, $script:state.online, $script:state.dailyRatio
     if ($before -ne $after) { $form.Invalidate() }
 })
 
