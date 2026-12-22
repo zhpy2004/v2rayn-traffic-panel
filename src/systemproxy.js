@@ -143,34 +143,54 @@ export async function updateProxyOverride(store, extraBypass = []) {
   return await readSystemProxy();
 }
 
-/** 按接管前记录的值还原 */
-export async function restoreSystemProxy(store) {
+/** 面板是否已接管系统代理（存在接管前备份） */
+export function hasCapturedProxy(store) {
+  return Boolean(store?.meta?.get('proxy.original'));
+}
+
+/**
+ * 按接管前记录的值还原。
+ * 先删除接管标记，再写注册表并通知 WinINet：慢速通知期间守卫/重启的面板
+ * 都不会再认为仍处于接管状态而把系统代理抢回 10810。
+ * io 仅用于离线测试注入（默认走真实注册表与通知脚本）。
+ */
+export async function restoreSystemProxy(store, io = {}) {
+  const setReg = io.regSet ?? regSet;
+  const notify = io.notify ?? notifyWinINet;
+  const readProxy = io.readSystemProxy ?? readSystemProxy;
   const saved = store.meta.get('proxy.original') ?? (readBackupFile() ? JSON.stringify(readBackupFile()) : null);
   if (!saved) return { restored: false, reason: '没有接管前的备份' };
   const before = JSON.parse(saved);
-  await regSet('ProxyServer', 'REG_SZ', before.server || '');
-  await regSet('ProxyEnable', 'REG_DWORD', before.enabled ? 1 : 0);
-  if (before.override) await regSet('ProxyOverride', 'REG_SZ', before.override);
-  if (before.autoConfig) await regSet('AutoConfigURL', 'REG_SZ', before.autoConfig);
-  await notifyWinINet();
   store.meta.del('proxy.original');
-  return { restored: true, proxy: await readSystemProxy() };
+  await setReg('ProxyServer', 'REG_SZ', before.server || '');
+  await setReg('ProxyEnable', 'REG_DWORD', before.enabled ? 1 : 0);
+  if (before.override) await setReg('ProxyOverride', 'REG_SZ', before.override);
+  if (before.autoConfig) await setReg('AutoConfigURL', 'REG_SZ', before.autoConfig);
+  await notify();
+  return { restored: true, proxy: await readProxy() };
 }
 
 /**
  * 用已保存的原值重新接管（幂等）：
  * 已有备份时只改 ProxyServer/ProxyEnable/Override，不会覆盖备份。
+ * onlyExisting=true 时（守卫重接管）若标记已消失则什么都不做，避免与手动还原竞态时重新捕获。
  */
-export async function applyCapture(store, relayPort, extraBypass = []) {
+export async function applyCapture(store, relayPort, extraBypass = [], { onlyExisting = false } = {}) {
   const saved = store.meta.get('proxy.original');
-  if (!saved) return captureSystemProxy(store, relayPort, extraBypass);
+  if (!saved) {
+    if (onlyExisting) return { applied: false, reason: '没有接管前的备份' };
+    return captureSystemProxy(store, relayPort, extraBypass);
+  }
   let before = null;
   try {
     before = JSON.parse(saved);
   } catch {
     before = null;
   }
-  if (!before) return captureSystemProxy(store, relayPort, extraBypass);
+  if (!before) {
+    if (onlyExisting) return { applied: false, reason: '接管前的备份无效' };
+    return captureSystemProxy(store, relayPort, extraBypass);
+  }
   await regSet('ProxyServer', 'REG_SZ', `127.0.0.1:${relayPort}`);
   await regSet('ProxyEnable', 'REG_DWORD', 1);
   await regSet('ProxyOverride', 'REG_SZ', mergeOverride(before.override, extraBypass));

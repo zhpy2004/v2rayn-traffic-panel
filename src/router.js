@@ -11,7 +11,7 @@
  */
 import { statSync } from 'node:fs';
 import { loadGeosite, buildMatcher } from './geo.js';
-import { DEFAULT_FAIL_CLOSED, normalizeBypass } from './settings.js';
+import { DEFAULT_FAIL_CLOSED, normalizeFailClosedDomains } from './settings.js';
 
 const CACHE = { file: '', mtime: 0, size: 0, sites: null };
 
@@ -69,9 +69,7 @@ export class Router {
   configure(settings) {
     const routing = settings?.routing ?? {};
     this.settings = routing;
-    this.failClosedDomains = Array.isArray(routing.failClosedDomains)
-      ? normalizeBypass(routing.failClosedDomains, DEFAULT_FAIL_CLOSED)
-      : [...DEFAULT_FAIL_CLOSED];
+    this.failClosedDomains = normalizeFailClosedDomains(routing.failClosedDomains);
     this.error = null;
 
     if (!routing.enabled) {
@@ -121,15 +119,21 @@ export class Router {
     return 'proxy';
   }
 
-  /** 按 host 判断上游不可用时是否允许回退直连：保护域名永远禁止 */
-  failOpen(host) {
-    if (this.isFailClosed(host)) return false;
-    return Boolean(this.settings?.failOpen);
+  /**
+   * 按 host 判断上游不可用时是否允许回退直连，并给出可区分的原因：
+   *  - protected-domain：命中「绝不直连」保护列表（永远禁止）
+   *  - fail-open-disabled：未命中保护，但全局 failOpen 关闭
+   *  - allowed：允许回退直连
+   */
+  failOpenDecision(host) {
+    if (this.isFailClosed(host)) return { allowed: false, reason: 'protected-domain' };
+    if (!this.settings?.failOpen) return { allowed: false, reason: 'fail-open-disabled' };
+    return { allowed: true, reason: 'allowed' };
   }
 
-  /** 兼容旧调用：带 host 时按保护列表判断，不带时等同全局开关 */
+  /** 按 host 判断上游不可用时是否允许回退直连：保护域名永远禁止 */
   canFailOpen(host) {
-    return this.failOpen(host);
+    return this.failOpenDecision(host).allowed;
   }
 
   status() {

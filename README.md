@@ -284,7 +284,8 @@ curl "http://127.0.0.1:8787/api/route?host=www.bing.com"    # proxy
 curl "http://127.0.0.1:8787/api/route?host=www.baidu.com"   # direct
 ```
 
-`/api/overview` 与 `/api/settings` 的 `routing.failClosedDomains` 会返回当前生效的保护域名列表。
+`/api/settings` 的响应结构是 `{ ok, settings: { routing: { failClosedDomains: [...] }, ... } }`，保护域名列表在 **`settings.routing.failClosedDomains`**；
+`/api/overview` 同时在顶层返回 `routing.failClosedDomains`（以及 `settings.routing.failClosedDomains`）。两者都反映当前生效的保护域名列表。
 
 ## 命令行与其它程序：统一走 10810
 
@@ -340,6 +341,9 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 * **还原** = 把值写回接管前的原样（通常是 `10808`）。
 
 接管前原值会存进数据库并落到 `data/proxy-original.json`，面板不在时也能用 `restore-proxy.cmd` 还原。
+`restore-proxy.cmd` / `scripts/restore-proxy.ps1` 会先清除数据库里的接管标记（SQLite `meta['proxy.original']`）和 `data/proxy-original.json`，再写回注册表；
+因此即使面板没在运行（崩溃/被杀后手动还原，之后再启动面板），守卫也不会再把系统代理抢回 `10810`。
+如果看护仍在运行，手动还原后 V2RayN 启动/状态变化时看护会按设计再次接管；想彻底还原请先退出看护/托盘。
 只要面板已接管系统代理（手动接管与看护模式都生效），V2RayN 若把代理改回 `10808`，面板每 8 秒检测并幂等重新接管；
 未接管、用户主动还原（删除接管备份）、系统代理关闭或改成其他地址时不抢。
 
@@ -402,7 +406,7 @@ V2RayN 没启动/没连节点，或入站端口不是 10808（改 `TRAFFIC_UPSTR
 普通代理域名按 fail-open 回退直连，国内域名照常直连。启动 V2RayN 并连上节点即可恢复。
 
 **Q：接管后上不了网？**
-双击 `restore-proxy.cmd`；再确认 V2RayN 本身通：
+双击 `restore-proxy.cmd`（会清除面板接管标记与备份，守卫不会抢回；看护仍在运行时请先退出看护/托盘）；再确认 V2RayN 本身通：
 `curl -x socks5h://127.0.0.1:10808 https://www.gstatic.com/generate_204`
 如果只是保护域名失败，请确认 V2RayN 已启动；若已手动 `POST /api/proxy {"action":"disable"}` 关闭系统代理，可重新在面板点「接管系统代理」。
 
@@ -461,7 +465,11 @@ v2rayn-traffic/
 ## 开发
 
 ```powershell
-npm run selftest    # 中转自检：SOCKS5 / HTTP CONNECT / HTTP 三条路径 + 字节计数
+npm run selftest    # 中转自检：SOCKS5 / HTTP CONNECT / HTTP 三条路径 + 字节计数 + fail-closed
+node test/proxy-guard.mjs       # 系统代理重接管守卫（离线 fake）
+node test/watcher-control.mjs   # 看护系统代理策略与 apply 失败重试（离线 fake）
+node test/restore-proxy-marker.mjs  # 手动还原清除接管标记（临时目录，不碰真实注册表）
+node test/server-smoke.mjs      # 隔离面板冒烟：/api/route 与设置页（临时 DB/端口）
 node test/seed-demo.mjs data/demo.db   # 造一批演示数据看界面
 ```
 

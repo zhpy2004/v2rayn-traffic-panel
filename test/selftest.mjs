@@ -121,40 +121,14 @@ function socksHandshake(socket, host, port) {
         const code = buf[1];
         const rest = buf.subarray(10);
         if (rest.length) socket.unshift(rest);
-        resolve({ code, reply: Buffer.from(buf.subarray(0, 10)) });
+        resolve({ code });
       }
     });
   });
 }
 
-function httpConnectAttempt(relayPort, host, targetPort) {
-  return new Promise((resolve, reject) => {
-    const socket = net.connect({ host: '127.0.0.1', port: relayPort });
-    let head = Buffer.alloc(0);
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(head.toString('latin1'));
-    };
-    socket.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      reject(err);
-    });
-    socket.once('connect', () => {
-      socket.write(`CONNECT ${host}:${targetPort} HTTP/1.1\r\nHost: ${host}:${targetPort}\r\n\r\n`);
-    });
-    socket.on('data', (chunk) => {
-      head = Buffer.concat([head, chunk]);
-      if (head.includes('\r\n\r\n') || head.length > 4096) finish();
-    });
-    socket.once('close', finish);
-  });
-}
-
-function plainHttpAttempt(relayPort, host, targetPort) {
+/** 原始代理请求：连接本地面板中转、发送请求并按选项读回响应文本 */
+function rawProxyAttempt(relayPort, request, { stopAtHead = false, timeoutMs = 0 } = {}) {
   return new Promise((resolve, reject) => {
     const socket = net.connect({ host: '127.0.0.1', port: relayPort });
     let data = '';
@@ -163,6 +137,7 @@ function plainHttpAttempt(relayPort, host, targetPort) {
     const finish = () => {
       if (settled) return;
       settled = true;
+      socket.destroy();
       resolve(data);
     };
     socket.on('error', (err) => {
@@ -171,16 +146,33 @@ function plainHttpAttempt(relayPort, host, targetPort) {
       if (connected) resolve(data);
       else reject(err);
     });
-    socket.setTimeout(2000, () => socket.destroy());
+    if (timeoutMs > 0) socket.setTimeout(timeoutMs, () => socket.destroy());
     socket.once('connect', () => {
       connected = true;
-      socket.write(`GET http://${host}:${targetPort}/hello HTTP/1.1\r\nHost: ${host}:${targetPort}\r\n\r\n`);
+      socket.write(request);
     });
     socket.on('data', (chunk) => {
       data += chunk.toString('latin1');
+      if (stopAtHead && (data.includes('\r\n\r\n') || data.length > 4096)) finish();
     });
     socket.once('close', finish);
   });
+}
+
+function httpConnectAttempt(relayPort, host, targetPort) {
+  return rawProxyAttempt(
+    relayPort,
+    `CONNECT ${host}:${targetPort} HTTP/1.1\r\nHost: ${host}:${targetPort}\r\n\r\n`,
+    { stopAtHead: true },
+  );
+}
+
+function plainHttpAttempt(relayPort, host, targetPort) {
+  return rawProxyAttempt(
+    relayPort,
+    `GET http://${host}:${targetPort}/hello HTTP/1.1\r\nHost: ${host}:${targetPort}\r\n\r\n`,
+    { timeoutMs: 2000 },
+  );
 }
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -293,16 +285,25 @@ async function testRoutingSettings() {
     assert.deepEqual(status.failClosedDomains, CLAUDE_DEFAULTS, '路由状态应包含保护域名列表');
     assert.equal(router.decide('claude.ai'), 'proxy', '保护域名应强制代理');
     assert.equal(router.decide('claude.ai'), 'proxy', '直连域名/直连分类不能覆盖保护域名');
-    assert.equal(router.failOpen('claude.ai'), false, '保护域名不允许 fail-open');
-    assert.equal(router.canFailOpen('claude.ai'), false, '兼容接口也应禁止保护域名 fail-open');
+    assert.equal(router.canFailOpen('claude.ai'), false, '保护域名不允许 fail-open');
+    assert.deepEqual(
+      router.failOpenDecision('claude.ai'),
+      { allowed: false, reason: 'protected-domain' },
+      '保护域名拒绝 fail-open 的原因应为 protected-domain',
+    );
     assert.equal(router.decide('API.Anthropic.COM.'), 'proxy', '保护域名匹配应忽略大小写与尾点');
-    assert.equal(router.failOpen('API.Anthropic.COM.'), false, '保护域名 fail-open 策略应忽略大小写与尾点');
+    assert.equal(router.canFailOpen('API.Anthropic.COM.'), false, '保护域名 fail-open 策略应忽略大小写与尾点');
     assert.equal(router.decide('claude.ai:443'), 'proxy', '保护域名匹配应忽略端口');
     assert.equal(router.isFailClosed('claude.ai:443'), true, '保护域名匹配应忽略端口');
-    assert.equal(router.failOpen('sub.claude.ai'), false, '保护域名子域不允许 fail-open');
+    assert.equal(router.canFailOpen('sub.claude.ai'), false, '保护域名子域不允许 fail-open');
     assert.equal(router.decide('cursor.sh'), 'proxy', '普通代理域名仍走代理');
     assert.equal(router.isFailClosed('cursor.sh'), false, '普通代理域名不命中保护');
-    assert.equal(router.failOpen('cursor.sh'), true, '普通代理域名沿用全局 failOpen');
+    assert.equal(router.canFailOpen('cursor.sh'), true, '普通代理域名沿用全局 failOpen');
+    assert.deepEqual(
+      router.failOpenDecision('cursor.sh'),
+      { allowed: true, reason: 'allowed' },
+      '普通域名允许 fail-open 的原因应为 allowed',
+    );
     assert.equal(router.decide('www.cn-example.test'), 'direct', 'cn 直连分类保持不变');
     assert.equal(router.decide('foo.lan.test'), 'direct', 'private 直连分类保持不变');
     assert.equal(router.decide('direct.example'), 'direct', '直连域名保持不变');
@@ -321,8 +322,18 @@ async function testRoutingSettings() {
       },
     });
     assert.equal(router.isFailClosed('claude.ai'), true);
-    assert.equal(router.failOpen('claude.ai'), false, '全局 failOpen 关闭时保护域名仍不允许');
-    assert.equal(router.failOpen('cursor.sh'), false, '普通域名应反映全局 failOpen=false');
+    assert.equal(router.canFailOpen('claude.ai'), false, '全局 failOpen 关闭时保护域名仍不允许');
+    assert.equal(router.canFailOpen('cursor.sh'), false, '普通域名应反映全局 failOpen=false');
+    assert.deepEqual(
+      router.failOpenDecision('cursor.sh'),
+      { allowed: false, reason: 'fail-open-disabled' },
+      '全局 failOpen 关闭时普通域名拒绝原因应为 fail-open-disabled',
+    );
+    assert.deepEqual(
+      router.failOpenDecision('claude.ai'),
+      { allowed: false, reason: 'protected-domain' },
+      '保护域名优先报告 protected-domain 而非全局开关',
+    );
 
     // 分流总开关关闭时保护域名仍强制代理且不允许 fail-open
     router.configure({
@@ -330,17 +341,27 @@ async function testRoutingSettings() {
     });
     assert.equal(router.decide('claude.ai'), 'proxy', 'routing.enabled=false 时保护域名仍走代理');
     assert.equal(router.isFailClosed('claude.ai'), true, 'routing.enabled=false 时仍命中保护');
-    assert.equal(router.failOpen('claude.ai'), false, 'routing.enabled=false 时保护域名仍禁止 fail-open');
+    assert.equal(router.canFailOpen('claude.ai'), false, 'routing.enabled=false 时保护域名仍禁止 fail-open');
     assert.equal(router.decide('example.org'), 'proxy', 'routing.enabled=false 时普通域名仍走代理');
-    assert.equal(router.failOpen('example.org'), true, 'routing.enabled=false 时普通域名仍反映全局 failOpen');
+    assert.equal(router.canFailOpen('example.org'), true, 'routing.enabled=false 时普通域名仍反映全局 failOpen');
 
-    // 旧设置/未规范化设置直接配置给 Router 时也应有默认保护
+    // 旧设置/未规范化设置直接配置给 Router 时也应有默认保护与规范化
     router.configure({
       routing: { enabled: true, failOpen: true, directDomains: ['claude.ai'] },
     });
     assert.equal(router.isFailClosed('claude.ai'), true, 'Router 应对缺少 failClosedDomains 的设置使用默认保护');
     assert.equal(router.decide('claude.ai'), 'proxy', '旧设置下保护域名不能被 directDomains 覆盖');
-    assert.equal(router.failOpen('claude.ai'), false, '旧设置下保护域名仍禁止 fail-open');
+    assert.equal(router.canFailOpen('claude.ai'), false, '旧设置下保护域名仍禁止 fail-open');
+
+    router.configure({
+      routing: { enabled: true, failOpen: true, failClosedDomains: [' Claude.AI ', 'bad domain', '*.EXAMPLE.org'] },
+    });
+    assert.deepEqual(
+      router.status().failClosedDomains,
+      ['claude.ai', '*.example.org'],
+      'Router 应对未规范化的保护域名列表做 trim/小写/丢弃非法项',
+    );
+    assert.equal(router.isFailClosed('sub.claude.ai'), true);
 
     // 自定义通配保护规则
     router.configure({ routing: { enabled: true, failOpen: true, failClosedDomains: ['*.example.org'] } });
@@ -387,7 +408,8 @@ async function testFailClosedRelay() {
     upstreamHost: '127.0.0.1',
     upstreamPort: downPort,
     decideRoute: (host) => router.decide(host),
-    failOpen: (host) => router.failOpen(host),
+    failOpen: (host) => router.canFailOpen(host),
+    failOpenReason: (host) => router.failOpenDecision(host).reason,
     probeUpstream: async () => {
       probeCalls += 1;
       return false;
@@ -401,7 +423,7 @@ async function testFailClosedRelay() {
     // 1. 保护域名同时出现在 directDomains，上游不可达：三种入口都失败且不直连
     configure();
     assert.equal(router.decide('127.0.0.1'), 'proxy', '保护域名应覆盖 directDomains');
-    assert.equal(router.failOpen('127.0.0.1'), false, '保护域名不允许 fail-open');
+    assert.equal(router.canFailOpen('127.0.0.1'), false, '保护域名不允许 fail-open');
     const baselineConnections = echoConnections;
     probeCalls = 0;
     debugEvents.length = 0;
@@ -429,8 +451,14 @@ async function testFailClosedRelay() {
       assert.equal(rec.down, 0, `保护域名 ${proto} 下行应为 0`);
     }
     assert.ok(
-      debugEvents.some((e) => /fail-closed/i.test(e.message ?? '') && /protected/i.test(e.message ?? '')),
-      '应有可区分的 protected/fail-closed 调试日志',
+      debugEvents.some(
+        (e) =>
+          e.reason === 'fail-closed' &&
+          e.cause === 'protected-domain' &&
+          /fail-closed/i.test(e.message ?? '') &&
+          /protected/i.test(e.message ?? ''),
+      ),
+      '应有 reason=fail-closed、cause=protected-domain 的调试事件',
     );
     console.log('  ✓ fail-closed：保护域名上游不可达时 SOCKS5/CONNECT/HTTP 失败且不直连、记录 route=proxy 0 字节');
 
@@ -456,7 +484,7 @@ async function testFailClosedRelay() {
     // 3. 普通代理域名上游不可达 + failOpen=true：仍回退直连并成功回显
     configure({ failClosedDomains: ['claude.ai'], directDomains: [], proxyDomains: ['127.0.0.1'] });
     assert.equal(router.decide('127.0.0.1'), 'proxy');
-    assert.equal(router.failOpen('127.0.0.1'), true);
+    assert.equal(router.canFailOpen('127.0.0.1'), true);
     const beforeOpenConnections = echoConnections;
     probeCalls = 0;
     const openSocks = net.connect({ host: '127.0.0.1', port: relayPort });
@@ -478,6 +506,44 @@ async function testFailClosedRelay() {
       '应记录 fail-open 到直连的调试日志',
     );
     console.log('  ✓ fail-open：普通代理域名上游不可达时仍回退直连成功');
+
+    // 4. 全局 failOpen=false 时普通代理域名拒绝 fail-open：原因与保护域名区分
+    configure({
+      failOpen: false,
+      failClosedDomains: ['claude.ai'],
+      directDomains: [],
+      proxyDomains: ['127.0.0.1'],
+    });
+    assert.equal(router.decide('127.0.0.1'), 'proxy');
+    assert.equal(router.canFailOpen('127.0.0.1'), false);
+    assert.deepEqual(router.failOpenDecision('127.0.0.1'), { allowed: false, reason: 'fail-open-disabled' });
+    const beforeDisabledOpenConnections = echoConnections;
+    const beforeDisabledOpenRecords = records.length;
+    probeCalls = 0;
+    debugEvents.length = 0;
+    const closedOpenSocks = net.connect({ host: '127.0.0.1', port: relayPort });
+    await new Promise((resolve) => closedOpenSocks.once('connect', resolve));
+    const closedOpenRes = await socksHandshake(closedOpenSocks, '127.0.0.1', ECHO_PORT);
+    assert.equal(closedOpenRes.code, 5, '全局 failOpen=false 时普通代理域名也应失败');
+    closedOpenSocks.destroy();
+    await waitFor(() => records.length > beforeDisabledOpenRecords);
+    assert.equal(echoConnections, beforeDisabledOpenConnections, '全局 failOpen=false 时不得直连源站');
+    assert.equal(probeCalls, 0, '全局 failOpen=false 时不应探测上游');
+    const closedOpenRec = records[records.length - 1];
+    assert.equal(closedOpenRec.route, 'proxy');
+    assert.equal(closedOpenRec.up, 0);
+    assert.equal(closedOpenRec.down, 0);
+    assert.ok(
+      debugEvents.some(
+        (e) =>
+          e.reason === 'fail-closed' &&
+          e.cause === 'fail-open-disabled' &&
+          /fail-open disabled/i.test(e.message ?? '') &&
+          !/protected/i.test(e.message ?? ''),
+      ),
+      '全局 failOpen=false 应给出 cause=fail-open-disabled 且不冒充 protected 的调试事件',
+    );
+    console.log('  ✓ fail-closed：全局 failOpen=false 拒绝原因与保护域名区分');
   } finally {
     await testRelay.stop();
   }

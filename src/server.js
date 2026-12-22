@@ -24,6 +24,7 @@ import {
   disableSystemProxy,
   probeUpstream,
   isV2RayNRunning,
+  hasCapturedProxy,
 } from './systemproxy.js';
 
 const store = openStore(config.dbFile);
@@ -34,7 +35,8 @@ const relay = new TrafficRelay({
   upstreamPort: config.upstreamPort,
   maxConnections: config.maxConnections,
   decideRoute: (host) => router.decide(host),
-  failOpen: (host) => router.failOpen(host),
+  failOpen: (host) => router.canFailOpen(host),
+  failOpenReason: (host) => router.failOpenDecision(host).reason,
   probeUpstream: () => probeUpstream({ timeout: 500 }),
 });
 
@@ -46,6 +48,13 @@ let geositeResolved = '';
 const live = { at: 0, proxy: null, upstream: false, v2rayN: false, refreshing: null };
 
 async function refreshLive(maxAgeMs = 2000) {
+  if (config.safeMode) {
+    live.proxy = { enabled: false, server: '', override: '', autoConfig: '' };
+    live.upstream = false;
+    live.v2rayN = false;
+    live.at = Date.now();
+    return live;
+  }
   if (live.proxy && Date.now() - live.at < maxAgeMs) return live;
   if (live.refreshing) {
     await live.refreshing;
@@ -78,8 +87,10 @@ async function resolveGeositePath(settings) {
   if (settings.routing?.geositePath) candidates.push(settings.routing.geositePath);
   if (process.env.GEOSITE_PATH) candidates.push(process.env.GEOSITE_PATH);
   candidates.push(join(config.root, 'data', 'geosite.dat'));
-  const exe = await findV2RayNExe();
-  if (exe) candidates.push(join(dirname(exe), 'bin', 'geosite.dat'));
+  if (!config.safeMode) {
+    const exe = await findV2RayNExe();
+    if (exe) candidates.push(join(dirname(exe), 'bin', 'geosite.dat'));
+  }
 
   for (const file of candidates) {
     try {
@@ -103,10 +114,17 @@ function effectiveBypass(settings) {
   return settings.routing?.enabled ? [] : settings.bypassDomains;
 }
 
+/** 首次接管与幂等接管共用同一组当前设置参数，避免各调用点重复拼接 */
+function captureCurrentProxy() {
+  return captureSystemProxy(store, config.relayPort, effectiveBypass(readSettings(store)));
+}
+function applyCurrentProxy(options) {
+  return applyCapture(store, config.relayPort, effectiveBypass(readSettings(store)), options);
+}
+
 const sseClients = new Set();
 const startedAt = Date.now();
 const publicDir = join(config.root, 'public');
-const pidFile = join(config.root, 'data', 'panel.pid');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -179,7 +197,7 @@ async function buildOverview() {
   const todayTotals = store.totals(today);
   await refreshLive();
   const proxy = live.proxy ?? { enabled: false, server: '', override: '', autoConfig: '' };
-  const captured = Boolean(store.meta.get('proxy.original'));
+  const captured = hasCapturedProxy(store);
   const reachable = live.upstream;
   const v2rayN = live.v2rayN;
   const relayTarget = `127.0.0.1:${config.relayPort}`;
@@ -202,7 +220,7 @@ async function buildOverview() {
         reachable,
       },
       v2rayN,
-      routingMode: await readRoutingMode(),
+      routingMode: config.safeMode ? '' : await readRoutingMode(),
       proxy: {
         ...proxy,
         captured,
@@ -313,7 +331,7 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
         host,
         route: router.decide(host),
         failClosed: router.isFailClosed(host),
-        failOpenAllowed: router.failOpen(host),
+        failOpenAllowed: router.canFailOpen(host),
         routing: { ...router.status(), geositePath: geositeResolved },
       });
     }
@@ -327,11 +345,17 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
       try {
         const settings = writeSettings(store, body);
         // 立即生效，不必等看护进程下一轮检查
-        if (settings.ballEnabled) startBall();
-        else stopBall();
+        if (!config.safeMode) {
+          if (settings.ballEnabled) startBall();
+          else stopBall();
+        }
         const routingStatus = await configureRouter(settings);
         // 分流开关或例外列表变了，就重写系统代理跳过列表（立即生效）
-        if ((body.bypassDomains !== undefined || body.routing !== undefined) && store.meta.get('proxy.original')) {
+        if (
+          !config.safeMode &&
+          (body.bypassDomains !== undefined || body.routing !== undefined) &&
+          hasCapturedProxy(store)
+        ) {
           await updateProxyOverride(store, effectiveBypass(settings)).catch(() => {});
         }
         broadcast('settings', settings);
@@ -373,8 +397,8 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
         });
       } else if (body.action === 'stop') {
         // 先还原系统代理再停，否则本机应用会指向一个已关闭的端口
-        if (store.meta.get('proxy.original')) {
-          await restoreSystemProxy(store).catch(() => {});
+        if (!config.safeMode && hasCapturedProxy(store)) {
+          await restoreCapturedProxy().catch(() => {});
           broadcast('status', { proxy: 'restored' });
         }
         await relay.stop();
@@ -386,22 +410,25 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
     }
 
     if (pathname === '/api/proxy' && req.method === 'POST') {
+      if (config.safeMode) {
+        return json(res, { ok: false, error: '安全模式（TRAFFIC_SAFE_MODE=1）已禁用系统代理操作' }, 403);
+      }
       const body = await readBody(req);
       if (body.action === 'capture') {
         if (!relay.running) await relay.start();
-        const result = await captureSystemProxy(store, config.relayPort, effectiveBypass(readSettings(store)));
+        const result = await captureCurrentProxy();
         broadcast('status', { proxy: 'captured' });
         return json(res, { ok: true, ...result });
       }
       if (body.action === 'restore') {
-        const result = await restoreSystemProxy(store);
+        const result = await restoreCapturedProxy();
         broadcast('status', { proxy: 'restored' });
         return json(res, { ok: true, ...result });
       }
       // 幂等接管：已有备份时只重写系统代理，不覆盖备份（看护进程在 V2RayN 重启后调用）
       if (body.action === 'apply') {
         if (!relay.running) await relay.start().catch(() => {});
-        const result = await applyCapture(store, config.relayPort, effectiveBypass(readSettings(store)));
+        const result = await applyCurrentProxy();
         broadcast('status', { proxy: 'captured' });
         return json(res, { ok: true, ...result });
       }
@@ -448,31 +475,33 @@ async function main() {
     console.error(`[relay] 端口 ${config.relayPort} 启动失败：${err.message}`);
   }
   server.listen(config.port, config.bindHost, async () => {
-    mkdirSync(join(config.root, 'data'), { recursive: true });
-    writeFileSync(pidFile, String(process.pid), 'utf8');
+    mkdirSync(dirname(config.pidFile), { recursive: true });
+    writeFileSync(config.pidFile, String(process.pid), 'utf8');
     console.log(`V2RayN 流量面板已启动: http://${config.bindHost}:${config.port}`);
     console.log(`计数中转: 127.0.0.1:${config.relayPort} -> ${config.upstreamHost}:${config.upstreamPort} (${relay.running ? '运行中' : '未运行'})`);
-    // 悬浮球开关开着就拉起（看护进程也会兜底）
-    try {
-      if (readSettings(store).ballEnabled) startBall();
-    } catch (err) {
-      console.error(`[ball] 启动失败：${err.message}`);
+    // 悬浮球开关开着就拉起（看护进程也会兜底）；离线安全模式不启动任何 UI 子进程
+    if (!config.safeMode) {
+      try {
+        if (readSettings(store).ballEnabled) startBall();
+      } catch (err) {
+        console.error(`[ball] 启动失败：${err.message}`);
+      }
     }
     // 重新接管守卫始终启动：只有已接管（存在 proxy.original）时才检查/接管，
     // 手动接管与看护模式下都生效；未接管时不读取也不改写系统代理。
-    startProxyGuard();
-    if (process.env.TRAFFIC_AUTO_CAPTURE === '1') {
+    if (!config.safeMode) startProxyGuard();
+    if (!config.safeMode && process.env.TRAFFIC_AUTO_CAPTURE === '1') {
       // 等 V2RayN 自己先把系统代理写好，再接管，避免刚起来就被它覆盖
       setTimeout(async () => {
         try {
-          await captureSystemProxy(store, config.relayPort, effectiveBypass(readSettings(store)));
+          await applyCurrentProxy();
           console.log('已自动接管系统代理（面板退出时还原）');
         } catch (err) {
           console.error(`[proxy] 自动接管失败：${err.message}`);
         }
       }, 4000);
     }
-    if (process.env.TRAFFIC_OPEN === '1') {
+    if (!config.safeMode && process.env.TRAFFIC_OPEN === '1') {
       spawn('cmd.exe', ['/c', 'start', '', `http://${config.bindHost}:${config.port}`], {
         windowsHide: true,
         detached: true,
@@ -493,11 +522,23 @@ function startProxyGuard() {
   proxyGuard = createProxyGuard({
     store,
     upstream: `${config.upstreamHost}:${config.upstreamPort}`,
+    isCaptured: () => hasCapturedProxy(store),
     readProxy: readSystemProxy,
-    // 幂等重新接管：保留已有的接管前备份，不被 V2RayN 写回的 10808 覆盖。
-    recapture: () => applyCapture(store, config.relayPort, effectiveBypass(readSettings(store))),
+    // 幂等重新接管：保留已有的接管前备份，不被 V2RayN 写回的 10808 覆盖；
+    // 若标记已在竞态中被手动还原清除，则不重新捕获。
+    recapture: () => applyCurrentProxy({ onlyExisting: true }),
     log: (message) => console.log(message),
   });
+}
+
+/** 还原系统代理时暂停守卫，避免慢速 WinINet 通知窗口内被重新接管 */
+async function restoreCapturedProxy() {
+  proxyGuard?.suspend();
+  try {
+    return await restoreSystemProxy(store);
+  } finally {
+    proxyGuard?.resume();
+  }
 }
 
 let closing = false;
@@ -505,16 +546,17 @@ async function shutdown() {
   if (closing) return;
   closing = true;
   console.log('\n正在关闭…');
-  if (store.meta.get('proxy.original')) {
-    await restoreSystemProxy(store).catch(() => {});
+  // 先停止守卫（含 in-flight 检查），再还原系统代理，避免关机时被抢回死端口
+  proxyGuard?.stop();
+  if (hasCapturedProxy(store)) {
+    await restoreCapturedProxy().catch(() => {});
     console.log('系统代理已还原');
   }
   for (const res of sseClients) res.end();
   sseClients.clear();
-  proxyGuard?.stop();
   await relay.stop().catch(() => {});
   try {
-    unlinkSync(pidFile);
+    unlinkSync(config.pidFile);
   } catch {
     /* 文件可能已不在 */
   }

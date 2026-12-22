@@ -130,7 +130,7 @@ async function stopPanel(reason) {
   }
 }
 
-/** 调用面板的代理接口：看护只用 apply（幂等接管），不再调用 disable */
+/** 调用面板的代理接口：看护只用 apply（幂等接管），不再调用 disable；返回是否成功 */
 async function setProxy(action, reason) {
   try {
     const res = await fetch(`http://127.0.0.1:${PANEL_PORT}/api/proxy`, {
@@ -140,9 +140,13 @@ async function setProxy(action, reason) {
       signal: AbortSignal.timeout(5000),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json().catch(() => null);
+    if (data && data.ok === false) throw new Error(data.error || '面板返回 ok=false');
     log(`系统代理 ${action}：${reason}`);
+    return true;
   } catch (err) {
     log(`系统代理 ${action} 失败：${err.message}`);
+    return false;
   }
 }
 
@@ -161,52 +165,83 @@ async function killStuckPanel(reason) {
   }
 }
 
+const PROXY_RETRY_BASE_MS = 4000;
+const PROXY_RETRY_MAX_MS = 60_000;
+
+function resolveDeps(deps = {}) {
+  return {
+    checkRunning: deps.isProcessRunning ?? isProcessRunning,
+    probe: deps.probePanel ?? probePanel,
+    start: deps.startPanel ?? startPanel,
+    proxy: deps.setProxy ?? setProxy,
+    killStuck: deps.killStuckPanel ?? killStuckPanel,
+    logFn: deps.log ?? log,
+    now: deps.now ?? (() => Date.now()),
+  };
+}
+
+/** 尝试幂等接管系统代理；失败时记待重试并按指数退避（4s 起、60s 上限）安排下一次 */
+async function tryApplyProxy(state, d, reason) {
+  let ok = false;
+  try {
+    ok = (await d.proxy('apply', reason)) !== false;
+  } catch (err) {
+    d.logFn(`系统代理 apply 异常：${err.message}`);
+  }
+  if (ok) {
+    state.proxyPending = false;
+    state.proxyFailures = 0;
+    state.proxyNextRetryAt = 0;
+    return true;
+  }
+  const failures = (state.proxyFailures ?? 0) + 1;
+  const delay = Math.min(PROXY_RETRY_MAX_MS, PROXY_RETRY_BASE_MS * 2 ** Math.min(failures - 1, 4));
+  state.proxyPending = true;
+  state.proxyFailures = failures;
+  state.proxyNextRetryAt = d.now() + delay;
+  d.logFn(`系统代理 apply 失败（第 ${failures} 次），${Math.round(delay / 1000)}s 后重试`);
+  return false;
+}
+
 /**
  * 启动对齐：面板常驻并始终由面板接管系统代理，不依赖 V2RayN 是否在运行。
  * 返回更新后的状态；依赖可注入以便离线自检。
  */
 export async function alignProxy(state = {}, deps = {}) {
-  const checkRunning = deps.isProcessRunning ?? isProcessRunning;
-  const probe = deps.probePanel ?? probePanel;
-  const start = deps.startPanel ?? startPanel;
-  const proxy = deps.setProxy ?? setProxy;
-
-  const running = await checkRunning();
-  let up = await probe();
-  if (!up) up = await start();
-  await proxy(
-    'apply',
+  const d = resolveDeps(deps);
+  const running = await d.checkRunning();
+  let up = await d.probe();
+  if (!up) up = await d.start();
+  const nextState = { ...state, running, up };
+  await tryApplyProxy(
+    nextState,
+    d,
     running
       ? '启动对齐：V2RayN 在运行，系统代理接管到面板'
       : '启动对齐：V2RayN 未运行，系统代理仍接管到面板',
   );
-  return { ...state, running, up };
+  return nextState;
 }
 
 export async function tick(state, deps = {}) {
-  const checkRunning = deps.isProcessRunning ?? isProcessRunning;
-  const probe = deps.probePanel ?? probePanel;
-  const start = deps.startPanel ?? startPanel;
-  const proxy = deps.setProxy ?? setProxy;
-  const killStuck = deps.killStuckPanel ?? killStuckPanel;
-  const logFn = deps.log ?? log;
-  const now = deps.now ?? (() => Date.now());
-
-  const running = await checkRunning();
-  const up = await probe();
+  const d = resolveDeps(deps);
+  const running = await d.checkRunning();
+  const up = await d.probe();
+  const nowMs = d.now();
 
   if (up) {
     state.failCount = 0;
     state.startFailures = 0;
     // 面板和端口保持不动；V2RayN 启动/退出都只是幂等确认系统代理仍指向面板。
+    let reason = '';
     if (state.running !== running) {
-      await proxy(
-        'apply',
-        running
-          ? 'V2RayN 已启动，系统代理保持指向面板'
-          : 'V2RayN 已退出，系统代理保持指向面板（保护域名 fail-closed）',
-      );
+      reason = running
+        ? 'V2RayN 已启动，系统代理保持指向面板'
+        : 'V2RayN 已退出，系统代理保持指向面板（保护域名 fail-closed）';
+    } else if (state.proxyPending && nowMs >= (state.proxyNextRetryAt ?? 0)) {
+      reason = `重试系统代理接管（第 ${(state.proxyFailures ?? 0) + 1} 次）`;
     }
+    if (reason) await tryApplyProxy(state, d, reason);
     return { ...state, running, up: true };
   }
 
@@ -214,7 +249,7 @@ export async function tick(state, deps = {}) {
 
   // 连续 3 次失败 → 面板大概率卡死，结束进程后重启
   if (state.failCount >= 3) {
-    const killed = await killStuck('连续 3 次健康检查失败');
+    const killed = await d.killStuck('连续 3 次健康检查失败');
     state.failCount = 0;
     if (killed) {
       // 卡死进程已清掉，立即重试，不必等退避
@@ -224,26 +259,28 @@ export async function tick(state, deps = {}) {
   }
 
   // 重启退避：2s, 4s, 8s, 16s, 32s, 60s 上限，避免每 2 秒拉起一个面板把机器拖死
-  const nowMs = now();
   const backoff = Math.min(60_000, 2000 * 2 ** Math.min(state.startFailures ?? 0, 5));
   if (nowMs - (state.lastStartAt ?? 0) < backoff) {
     return { ...state, running, up: false };
   }
   state.lastStartAt = nowMs;
 
-  const started = await start();
+  const started = await d.start();
   if (started) {
     state.startFailures = 0;
     state.failCount = 0;
     // 面板常驻：即使 V2RayN 没开，10810 也要在监听，系统代理也要始终指向它。
-    if (running) await proxy('apply', '面板已启动，接管系统代理');
-    else await proxy('apply', '面板已启动（V2RayN 未运行），系统代理仍指向面板');
+    await tryApplyProxy(
+      state,
+      d,
+      running ? '面板已启动，接管系统代理' : '面板已启动（V2RayN 未运行），系统代理仍指向面板',
+    );
     return { ...state, running, up: true };
   }
 
   state.startFailures = (state.startFailures ?? 0) + 1;
   const next = Math.min(60_000, 2000 * 2 ** Math.min(state.startFailures, 5)) / 1000;
-  logFn(`面板启动失败（第 ${state.startFailures} 次），${next}s 后重试`);
+  d.logFn(`面板启动失败（第 ${state.startFailures} 次），${next}s 后重试`);
   return { ...state, running, up: false };
 }
 

@@ -72,7 +72,7 @@ const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const DOMAIN_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/i;
 
 /** 校验域名列表：去重、转小写、丢弃非法项 */
-export function normalizeBypass(input, fallback = DEFAULT_BYPASS) {
+export function normalizeDomainList(input, fallback = DEFAULT_BYPASS) {
   if (!Array.isArray(input)) return [...fallback];
   const seen = new Set();
   const out = [];
@@ -87,6 +87,17 @@ export function normalizeBypass(input, fallback = DEFAULT_BYPASS) {
     if (out.length >= 60) break;
   }
   return out;
+}
+
+/**
+ * 规范化「绝不直连域名」列表；缺失/非数组时回落到默认 Claude 父域。
+ * 设置读写与 Router.configure 共用这一处回落与规范化规则。
+ */
+export function normalizeFailClosedDomains(input) {
+  return normalizeDomainList(
+    Array.isArray(input) ? input : DEFAULT_FAIL_CLOSED,
+    DEFAULT_FAIL_CLOSED,
+  );
 }
 
 /** 校验面板分流配置 */
@@ -114,18 +125,15 @@ export function normalizeRouting(input) {
     geositePath: typeof src.geositePath === 'string' ? src.geositePath.trim().slice(0, 1024) : '',
     directCategories: categories(src.directCategories, base.directCategories),
     proxyCategories: categories(src.proxyCategories, base.proxyCategories),
-    directDomains: normalizeBypass(
+    directDomains: normalizeDomainList(
       Array.isArray(src.directDomains) ? src.directDomains : base.directDomains,
       base.directDomains,
     ),
-    proxyDomains: normalizeBypass(
+    proxyDomains: normalizeDomainList(
       Array.isArray(src.proxyDomains) ? src.proxyDomains : base.proxyDomains,
       base.proxyDomains,
     ),
-    failClosedDomains: normalizeBypass(
-      Array.isArray(src.failClosedDomains) ? src.failClosedDomains : base.failClosedDomains,
-      base.failClosedDomains,
-    ),
+    failClosedDomains: normalizeFailClosedDomains(src.failClosedDomains),
   };
 }
 
@@ -190,7 +198,7 @@ export function readSettings(store) {
       ballAppearance: normalizeAppearance(parsed.ballAppearance),
       dailyLimit: Number.isFinite(parsed.dailyLimit) && parsed.dailyLimit >= 0 ? parsed.dailyLimit : 0,
       monthlyLimit: Number.isFinite(parsed.monthlyLimit) && parsed.monthlyLimit >= 0 ? parsed.monthlyLimit : 0,
-      bypassDomains: normalizeBypass(parsed.bypassDomains ?? DEFAULT_BYPASS),
+      bypassDomains: normalizeDomainList(parsed.bypassDomains ?? DEFAULT_BYPASS),
       routing: normalizeRouting(parsed.routing ?? DEFAULT_ROUTING),
     };
   } catch {
@@ -230,7 +238,7 @@ export function writeSettings(store, patch) {
 
   if (patch.bypassDomains !== undefined) {
     if (!Array.isArray(patch.bypassDomains)) throw new Error('bypassDomains 必须是字符串数组');
-    next.bypassDomains = normalizeBypass(patch.bypassDomains);
+    next.bypassDomains = normalizeDomainList(patch.bypassDomains);
   }
 
   for (const key of ['dailyLimit', 'monthlyLimit']) {

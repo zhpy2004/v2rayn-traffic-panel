@@ -11,6 +11,20 @@ import { EventEmitter } from 'node:events';
 const HANDSHAKE_TIMEOUT_MS = 35_000;
 const IDLE_TIMEOUT_MS = 300_000;
 
+/** 上游失败且路由拒绝 fail-open 时抛出；reason 区分保护域名与全局开关关闭 */
+export class FailClosedError extends Error {
+  constructor(host, reason, detail) {
+    const message = reason === 'protected-domain'
+      ? `fail-closed: fail-open refused for protected domain ${host}: ${detail}`
+      : `fail-closed: fail-open disabled for ${host}: ${detail}`;
+    super(message);
+    this.name = 'FailClosedError';
+    this.kind = 'fail-closed';
+    this.host = host;
+    this.reason = reason;
+  }
+}
+
 /** 带缓冲的 socket 读取器：SOCKS/HTTP 握手期间按需读取，结束后把剩余字节交还。 */
 class SockReader {
   constructor(socket) {
@@ -225,7 +239,7 @@ function relayPipe(src, dst, onBytes) {
 }
 
 export class TrafficRelay extends EventEmitter {
-  constructor({ port, upstreamHost, upstreamPort, maxConnections = 512, decideRoute, failOpen, probeUpstream }) {
+  constructor({ port, upstreamHost, upstreamPort, maxConnections = 512, decideRoute, failOpen, failOpenReason, probeUpstream }) {
     super();
     this.port = port;
     this.upstreamHost = upstreamHost;
@@ -233,6 +247,7 @@ export class TrafficRelay extends EventEmitter {
     this.maxConnections = maxConnections;
     this.decideRoute = typeof decideRoute === 'function' ? decideRoute : () => 'proxy';
     this.failOpen = typeof failOpen === 'function' ? failOpen : () => false;
+    this.failOpenReason = typeof failOpenReason === 'function' ? failOpenReason : () => 'fail-open-disabled';
     this.probeUpstream = typeof probeUpstream === 'function' ? probeUpstream : async () => true;
     this.server = null;
     this.running = false;
@@ -355,11 +370,12 @@ export class TrafficRelay extends EventEmitter {
           // 只有确认上游真的不可用才回退直连；上游只是慢就不回退，否则「慢」会变成「卡死」。
           const allowFailOpen = Boolean(this.failOpen(hs.host));
           if (!allowFailOpen) {
-            const denied = new Error(
-              `fail-closed: fail-open refused for ${hs.host} (protected domain or fail-open disabled): ${err.message}`,
+            const reason = this.failOpenReason(hs.host);
+            throw new FailClosedError(
+              hs.host,
+              reason === 'protected-domain' ? 'protected-domain' : 'fail-open-disabled',
+              err.message,
             );
-            denied.failClosed = true;
-            throw denied;
           }
           const upstreamAlive = await this.probeUpstream();
           if (upstreamAlive) throw err;
@@ -425,9 +441,10 @@ export class TrafficRelay extends EventEmitter {
       upstream.once('error', done);
     } catch (err) {
       const info = { message: err instanceof Error ? err.message : String(err), proto: record.proto };
-      if (err?.failClosed) {
-        info.reason = 'fail-closed';
-        info.host = record.host;
+      if (err instanceof FailClosedError) {
+        info.reason = err.kind;
+        info.cause = err.reason;
+        info.host = err.host;
       }
       this.emit('debug', info);
       try {

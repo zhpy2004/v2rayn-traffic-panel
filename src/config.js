@@ -23,6 +23,10 @@ export const config = {
   upstreamPort: num(process.env.TRAFFIC_UPSTREAM_PORT, 10808),
   /** SQLite 数据库文件 */
   dbFile: process.env.TRAFFIC_DB || join(root, 'data', 'traffic.db'),
+  /** 面板 PID 文件（离线冒烟可重定向到临时目录） */
+  pidFile: process.env.TRAFFIC_PID_FILE || join(root, 'data', 'panel.pid'),
+  /** 离线安全模式：不启动悬浮球/托盘、不探测 V2RayN/注册表、禁用系统代理写操作 */
+  safeMode: process.env.TRAFFIC_SAFE_MODE === '1',
   /** 面板绑定地址：默认只监听本机 */
   bindHost: process.env.TRAFFIC_BIND || '127.0.0.1',
   /** 中转并发上限 */

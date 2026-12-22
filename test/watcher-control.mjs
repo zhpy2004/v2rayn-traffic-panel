@@ -19,6 +19,7 @@ function createFakeWorld({
   running = false,
   panelUp = false,
   systemProxy = { enabled: false, server: '', override: '' },
+  failApply = 0,
 } = {}) {
   const state = {
     running,
@@ -29,21 +30,29 @@ function createFakeWorld({
     actions: [],
     starts: 0,
     restores: 0,
+    now: 1_000_000,
+    failApply,
   };
 
   async function setProxy(action, reason) {
-    state.actions.push({ action, reason });
     if (action === 'disable') {
+      state.actions.push({ action, reason });
       state.proxy = { ...state.proxy, enabled: false };
-      return;
+      return true;
     }
     if (action === 'apply') {
+      if (state.failApply > 0) {
+        state.failApply -= 1;
+        state.actions.push({ action, reason, failed: true });
+        return false;
+      }
+      state.actions.push({ action, reason });
       if (!state.backup) {
         state.backup = { ...state.proxy };
         state.backupWrites.push({ ...state.proxy });
       }
       state.proxy = { ...state.proxy, enabled: true, server: RELAY };
-      return;
+      return true;
     }
     throw new Error(`unexpected proxy action: ${action}`);
   }
@@ -71,7 +80,7 @@ function createFakeWorld({
     setProxy,
     killStuckPanel: async () => false,
     log: () => {},
-    now: () => 1_000_000,
+    now: () => state.now,
   };
 
   return { state, deps, panelShutdown };
@@ -177,7 +186,92 @@ async function main() {
     console.log('  ✓ V2RayN 启动/退出/重启：幂等 apply，接管前备份不被覆盖');
   }
 
-  // --- 5. 静态约束：watcher 不再调用 disable；手动 disable 接口仍保留 ---
+  // --- 5. apply 失败后按退避重试，直到成功；不每 2 秒反复打面板 ---
+  {
+    const world = createFakeWorld({
+      running: true,
+      panelUp: false,
+      systemProxy: { enabled: true, server: UPSTREAM, override: '<local>' },
+      failApply: 2,
+    });
+    let state = await alignProxy({ running: null, up: null }, world.deps);
+    assert.equal(world.state.proxy.server, UPSTREAM, '启动对齐 apply 失败时不应假装修正系统代理');
+    assert.equal(world.state.actions.length, 1, '启动对齐应尝试一次 apply');
+    assert.equal(state.proxyPending, true, 'apply 失败后应标记待重试');
+    assert.equal(world.state.backupWrites.length, 0, '失败的 apply 不应写入备份');
+
+    const firstFailAt = world.state.now;
+    world.state.actions.length = 0;
+    world.state.now = firstFailAt + 3999;
+    state = await tick(state, world.deps);
+    assert.equal(world.state.actions.length, 0, '退避期内不应每个 tick 都重试 apply');
+
+    world.state.now = firstFailAt + 4000;
+    state = await tick(state, world.deps);
+    assert.equal(world.state.actions.length, 1, '首次失败后 4 秒应重试 apply');
+    assert.equal(world.state.actions[0].action, 'apply');
+    assert.equal(world.state.proxy.server, UPSTREAM, '第二次失败后系统代理仍未接管');
+    assert.equal(state.proxyPending, true, '第二次失败后仍应保持待重试');
+    assert.equal(state.proxyFailures, 2);
+
+    const secondFailAt = world.state.now;
+    world.state.actions.length = 0;
+    world.state.now = secondFailAt + 7999;
+    state = await tick(state, world.deps);
+    assert.equal(world.state.actions.length, 0, '连续失败后应等待更长的退避');
+
+    world.state.now = secondFailAt + 8000;
+    state = await tick(state, world.deps);
+    assert.equal(world.state.actions.length, 1, '退避到期后应再次重试 apply');
+    assert.equal(world.state.proxy.enabled, true, '重试成功后系统代理应启用');
+    assert.equal(world.state.proxy.server, RELAY, '重试成功后系统代理应指向面板');
+    assert.equal(state.proxyPending, false, '成功后应清除待重试标记');
+    assert.equal(state.proxyFailures, 0, '成功后应重置失败计数');
+    assert.equal(world.state.backupWrites.length, 1, '重试成功只应保存一次原始备份');
+    assert.equal(world.state.backupWrites[0].server, UPSTREAM, '备份应保留原始 V2RayN 地址');
+
+    world.state.actions.length = 0;
+    world.state.now += 20_000;
+    state = await tick(state, world.deps);
+    assert.equal(world.state.actions.length, 0, '接管成功后状态未变不应再调用 apply');
+    console.log('  ✓ apply 失败：按 4s/8s 退避重试直到成功，成功后不再重复调用');
+  }
+
+  // --- 6. 面板重启后 apply 首次失败也会在后续 tick 重试，保留启动/重启接管行为 ---
+  {
+    const world = createFakeWorld({
+      running: false,
+      panelUp: false,
+      systemProxy: { enabled: false, server: '', override: '' },
+    });
+    let state = await alignProxy({ running: null, up: null }, world.deps);
+    assert.equal(world.state.proxy.server, RELAY);
+    world.panelShutdown();
+    assert.equal(world.state.proxy.enabled, false);
+
+    world.state.failApply = 1;
+    world.state.actions.length = 0;
+    state = await tick(state, world.deps);
+    assert.equal(world.state.starts, 2, '面板退出后应重新拉起面板');
+    assert.equal(world.state.actions.length, 1, '面板重启后应先尝试一次 apply');
+    assert.equal(world.state.actions[0].failed, true);
+    assert.equal(world.state.proxy.enabled, false, '面板重启后 apply 失败时暂未接管');
+    assert.equal(state.up, true);
+    assert.equal(state.proxyPending, true, '面板重启 apply 失败后应待重试');
+
+    const failedAt = world.state.now;
+    world.state.actions.length = 0;
+    world.state.now = failedAt + 4000;
+    state = await tick(state, world.deps);
+    assert.equal(world.state.actions.length, 1, '面板仍在运行时应重试 apply');
+    assert.equal(world.state.proxy.enabled, true, '重试成功后应重新启用系统代理');
+    assert.equal(world.state.proxy.server, RELAY, '重试成功后应重新指向面板');
+    assert.equal(state.proxyPending, false);
+    assert.equal(world.state.starts, 2, '重试 apply 不应重复拉起面板');
+    console.log('  ✓ 面板重启后 apply 失败：后续 tick 重试成功，不重复拉起面板');
+  }
+
+  // --- 7. 静态约束：watcher 不再调用 disable；手动 disable 接口仍保留 ---
   {
     const watcherSource = readFileSync(new URL('../src/watcher.mjs', import.meta.url), 'utf8');
     const serverSource = readFileSync(new URL('../src/server.js', import.meta.url), 'utf8');
