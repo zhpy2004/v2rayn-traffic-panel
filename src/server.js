@@ -494,7 +494,8 @@ function startProxyGuard() {
     store,
     upstream: `${config.upstreamHost}:${config.upstreamPort}`,
     readProxy: readSystemProxy,
-    recapture: () => captureSystemProxy(store, config.relayPort, effectiveBypass(readSettings(store))),
+    // 幂等重新接管：保留已有的接管前备份，不被 V2RayN 写回的 10808 覆盖。
+    recapture: () => applyCapture(store, config.relayPort, effectiveBypass(readSettings(store))),
     log: (message) => console.log(message),
   });
 }

@@ -9,7 +9,7 @@ start "" explorer.exe "%~dp0scripts\watcher-hidden.vbs"
 start "" explorer.exe "%~dp0scripts\tray-hidden.vbs"
 
 echo Started in the background:
-echo   - watcher: starts the panel + captures the proxy when V2RayN starts
+echo   - watcher: starts the panel and keeps the system proxy on the panel
 echo   - tray: notification area icon, left click opens the panel window
 echo   - logs: %~dp0data\watcher.log, %~dp0data\tray.log
 ping -n 4 127.0.0.1 >nul 2>&1

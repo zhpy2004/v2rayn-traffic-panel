@@ -1,9 +1,9 @@
 # V2RayN 流量面板
 
-> 按站点统计代理流量 · 本月总量 · 实时速率 · 托盘常驻 · 跟着 V2RayN 自动启停
+> 按站点统计代理流量 · 本月总量 · 实时速率 · 托盘常驻 · 看护常驻并让系统代理始终指向面板
 >
 > A local traffic dashboard for V2RayN on Windows: per-host proxy traffic, monthly total,
-> live rate, tray icon, and automatic start/stop that follows the V2RayN process.
+> live rate, tray icon, and an always-on watcher that keeps the panel and system proxy in place.
 > Zero runtime dependencies (Node 24 built-in `node:sqlite`), everything stays on your machine.
 
 ![面板截图](docs/screenshot.png)
@@ -42,16 +42,17 @@ V2RayN 本地入站 127.0.0.1:10808
 - **上限提醒**：设置日/月额度，超额时悬浮球变红、面板顶部出现「超限」胶囊
 - **直连例外**：只把「更新 + 网络探测」类域名写进系统代理跳过列表，登录/商店/Office 等一律走代理
 - **面板分流**：V2RayN 只当纯管道，面板按 geosite.dat 自己分流（国内直连/国外走节点），统计拆成代理与直连两本账
-- **设置页**：`/settings.html` 管理悬浮球开关与月/日上限
+- **绝不直连域名（fail-closed）**：默认保护 Claude 相关父域，命中即永远走代理，上游不可用时直接失败而不是回退直连
+- **设置页**：`/settings.html` 管理悬浮球开关、月/日上限与分流/保护域名
 - **一屏布局**：1280×900、1366×768、1920×1080 下都不用滚动即可看完（窗口过小才回退成可滚动）
 - **托盘**：蓝底 ¥ 图标，左键开面板，右键看本月流量、开数据目录
-- **自动启停**：看护进程盯着 `v2rayN.exe`，V2RayN 起来就开面板并接管系统代理，退出就还原并收工
-- **统一入口**：10810 常驻，代理开走节点、代理关自动直连（fail-open），命令行/IDE 不再因代理没开而断网
+- **看护常驻**：看护进程拉起并守护面板；面板运行期间系统代理始终指向 `127.0.0.1:10810`，V2RayN 退出或未启动也不关成直连
+- **统一入口**：10810 常驻，普通代理域名上游不可用时 fail-open 自动直连；保护域名 fail-closed 直接失败；国内域名直连保留
 - **零依赖**：运行时只用 Node 内置模块，前端原生 JS + Canvas，没有构建步骤
 
 ## 快速开始
 
-要求：Windows + Node.js ≥ 22.5（`node --version` 查看）+ 已安装并运行的 V2RayN（默认入站 `127.0.0.1:10808`）。
+要求：Windows + Node.js ≥ 22.5（`node --version` 查看）+ 已安装 V2RayN（默认入站 `127.0.0.1:10808`，不要求先运行）。
 
 ### 方式一：全自动（推荐）
 
@@ -60,7 +61,7 @@ install-autostart.cmd   :: 注册登录自启（当前用户，不需要管理�
 start-watch.cmd         :: 立即生效，不用重启/注销
 ```
 
-之后：登录 Windows → 看护在后台待命 → 打开 V2RayN → 面板自动起来并接管系统代理。
+之后：登录 Windows → 看护在后台拉起面板并接管系统代理（不需要先开 V2RayN）→ 打开 V2RayN 后普通代理流量走节点；Claude 等保护域名始终经过面板且永不直连。
 面板地址：`http://127.0.0.1:8787`，通知区域会出现托盘图标。
 
 ### 方式二：手动
@@ -233,13 +234,27 @@ $env:TRAFFIC_OPEN=1            # 启动后自动开浏览器
 
 这样统计才有意义：**只有真正发往节点的流量才计入「代理流量」**，直连的单独一本账。
 
+### 绝不直连域名（fail-closed）
+
+设置页 →「面板分流」→「绝不直连域名」默认包含 Claude 相关父域：
+
+`anthropic.com` `claude.ai` `claude.com` `claudeusercontent.com` `claudemcpcontent.com`
+
+- 列表支持普通域名与 `*.example.com`，两种写法都按「精确匹配或子域后缀匹配」生效，不区分大小写、忽略尾点与端口。
+- 命中保护列表的连接**永远走代理**：优先于强制代理域名、直连域名和分类规则，即使关闭「启用面板分流」也仍然生效。
+- 上游（V2RayN `10808`）不可用时**直接失败**（SOCKS5 握手失败 / HTTP CONNECT 502 / 普通 HTTP 连接关闭），不会回退直连；
+  失败连接记为 `route=proxy`、上下行 0 字节，调试日志会给出 protected/fail-closed 拒绝原因。
+- 旧版本保存的设置里没有 `failClosedDomains` 字段时，升级后自动使用上面的默认保护列表；可在设置页增删，保存后写入设置 API 与 SQLite。
+- 国内直连（`cn`/`private` 分类、`directDomains`）与普通代理域名的 fail-open 行为保持不变（命中保护列表的域名除外）。
+
 ### 规则优先级
 
-1. **强制代理域名**（`proxyDomains`，默认 anthropic / claude / cursor）
-2. **直连域名**（`directDomains`，默认只有更新与网络探测：windowsupdate / delivery.mp.microsoft.com / msedge.net / msftconnecttest / msftncsi）
-3. **强制代理分类**（`proxyCategories`，默认 `google`）
-4. **直连分类**（`directCategories`，默认 `cn`、`private`）
-5. 都不命中 → 走代理
+1. **绝不直连域名**（`failClosedDomains`，默认 Claude 相关父域）→ 始终代理，不允许 fail-open
+2. **强制代理域名**（`proxyDomains`，默认 anthropic / claude / cursor）
+3. **直连域名**（`directDomains`，默认只有更新与网络探测：windowsupdate / delivery.mp.microsoft.com / msedge.net / msftconnecttest / msftncsi）
+4. **强制代理分类**（`proxyCategories`，默认 `google`）
+5. **直连分类**（`directCategories`，默认 `cn`、`private`）
+6. 都不命中 → 走代理
 
 国内域名来自 V2RayN 自带的 `geosite.dat`（`cn` 分类约 **9 万条**，`private` 约 100 条），
 不用手工维护，也不会塞进注册表。面板启动时自动从 V2RayN 安装目录的 `bin/geosite.dat` 读取；
@@ -264,9 +279,12 @@ $env:TRAFFIC_OPEN=1            # 启动后自动开浏览器
 ### 调试
 
 ```powershell
+curl "http://127.0.0.1:8787/api/route?host=claude.ai"       # route=proxy, failClosed=true, failOpenAllowed=false
 curl "http://127.0.0.1:8787/api/route?host=www.bing.com"    # proxy
 curl "http://127.0.0.1:8787/api/route?host=www.baidu.com"   # direct
 ```
+
+`/api/overview` 与 `/api/settings` 的 `routing.failClosedDomains` 会返回当前生效的保护域名列表。
 
 ## 命令行与其它程序：统一走 10810
 
@@ -274,8 +292,8 @@ curl "http://127.0.0.1:8787/api/route?host=www.baidu.com"   # direct
 
 | 状态 | 10810 的行为 |
 |---|---|
-| V2RayN 在运行 | 按分流规则转发（命中代理的走节点） |
-| V2RayN 没运行 | **自动回退直连**（fail-open），不会像写死 10808 那样断网 |
+| V2RayN 在运行 | 按分流规则转发（命中代理的走节点，国内直连） |
+| V2RayN 没运行 | 普通代理域名**自动回退直连**（fail-open）；**绝不直连域名（默认 Claude 相关）直接失败**，不会直连；国内域名照常直连 |
 
 所以命令行、IDE、SDK 里的代理地址统一写成 `127.0.0.1:10810` 即可，不用跟着代理软件开关改。
 
@@ -297,10 +315,16 @@ NO_PROXY / no_proxy                   = localhost,127.0.0.1,::1,*.local
 
 ### fail-open 的取舍
 
-设置页 →「面板分流」→「上游不可用时直连」可以关掉。
+设置页 →「面板分流」→「上游不可用时直连（fail-open）」控制的是**不在「绝不直连域名」列表里**的代理域名。
 
-- **开着（默认）**：代理没开时仍能上网，代价是那些本该走代理的流量会以真实 IP 直连。
-- **关掉**：V2RayN 不可用时直接报错，不会悄悄泄露真实 IP。
+- **开着（默认）**：V2RayN 不可用时，普通代理域名仍能上网，代价是这些流量会以真实 IP 直连；保护域名不受此开关影响，始终 fail-closed。
+- **关掉**：V2RayN 不可用时，普通代理域名也直接报错，不会悄悄泄露真实 IP。
+
+看护模式下面板运行期间系统代理始终指向面板（V2RayN 退出或未启动也不关闭），因此：
+
+- 保护域名（默认 Claude 相关）：上游不可用 → 直接失败，不会绕过面板直连。
+- 普通代理域名：按上面的 fail-open 开关决定回退直连还是直接失败。
+- 国内直连分类 / 直连域名：照常直连，不消耗 VPS 流量（命中保护列表的除外）。
 
 > 回退前会先探测 10808：只有确认 V2RayN 真的没开才走直连。V2RayN 在、只是节点慢时，面板会直接报错而不是切直连——否则「慢」会变成「卡死」。
 
@@ -316,18 +340,30 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 * **还原** = 把值写回接管前的原样（通常是 `10808`）。
 
 接管前原值会存进数据库并落到 `data/proxy-original.json`，面板不在时也能用 `restore-proxy.cmd` 还原。
-只要面板已接管系统代理（手动接管与看护模式都生效），V2RayN 若把代理改回 `10808`，面板每 8 秒检测并重新接管；未接管、用户主动还原（删除接管备份）、系统代理关闭或改成其他地址时不抢。
+只要面板已接管系统代理（手动接管与看护模式都生效），V2RayN 若把代理改回 `10808`，面板每 8 秒检测并幂等重新接管；
+未接管、用户主动还原（删除接管备份）、系统代理关闭或改成其他地址时不抢。
 
-## 自动启停（看护进程）
+看护模式下面板运行期间系统代理**始终由面板接管**：V2RayN 启动、退出或从未运行都指向 `127.0.0.1:10810`，
+不会调用 `disable` 关成直连。面板正常退出（如看护退出、关闭面板）时仍按备份还原系统代理。
+`POST /api/proxy` 的 `disable` 动作保留给手动/兼容使用（关闭系统代理但保留备份与 10810 端口），看护不再调用。
 
-`src/watcher.mjs` 每 2 秒检查一次 `v2rayN.exe`：
+## 看护进程（始终接管系统代理）
+
+`src/watcher.mjs` 每 2 秒检查一次 `v2rayN.exe` 与面板健康状态：
 
 | 事件 | 动作 |
 |---|---|
-| V2RayN 启动 | 拉起面板（隐藏窗口），4 秒后接管系统代理 |
-| V2RayN 退出 | 先还原系统代理，再关闭面板 |
-| 面板被误杀 | 2 秒内重新拉起 |
+| 启动看护 | 拉起面板（隐藏窗口，若未运行）并**幂等接管**系统代理到 `127.0.0.1:10810`，即使 V2RayN 未运行 |
+| V2RayN 启动/重启 | 再次幂等 `apply`，确保系统代理仍指向面板；不重复覆盖接管前备份 |
+| V2RayN 退出 | **不再关闭系统代理**，保持指向面板：保护域名由面板 fail-closed 返回失败，普通代理域名按 fail-open，国内域名照常直连 |
+| 面板被误杀 / 退出后重启 | 2 秒内重新拉起面板并重新接管系统代理（即使 V2RayN 仍关闭） |
+| 面板正常退出 | 保持现有行为：按 `proxy.original` 备份还原系统代理 |
 | 重复启动看护 | 检测到 `data/watcher.pid` 后直接退出 |
+
+> **与旧版本的区别**：旧版看护在 V2RayN 退出、或启动时 V2RayN 未运行的情况下会调用 `disable` 关闭系统代理
+> （`ProxyEnable=0`），浏览器随即全部直连，此时打开 `claude.ai` 或运行 Claude Code 可能暴露真实 IP。
+> 现在只要看护/面板在运行，系统代理就始终指向面板：V2RayN 不在时保护域名会直接失败，普通代理域名才 fail-open 直连。
+> 面板与看护完全退出后没有进程执行 fail-closed，系统代理按还原逻辑恢复；需要保护时请保持看护运行。
 
 `install-autostart.cmd` 在**当前用户的「启动」文件夹**放两个快捷方式（看护 + 托盘），
 登录时静默拉起，不写计划任务、不需要管理员。卸载用 `uninstall-autostart.cmd`。
@@ -361,9 +397,14 @@ GFW 与机场看到的流量与之前一致。真正的变化是本机多了一�
 **Q：显示「V2RayN 未连接」？**
 V2RayN 没启动/没连节点，或入站端口不是 10808（改 `TRAFFIC_UPSTREAM_PORT`）。
 
+**Q：V2RayN 退出后 Claude 打不开，但其他网站能上？**
+这是预期行为：看护仍让系统代理指向面板，Claude 相关域名在保护列表里，上游不可用时 fail-closed 直接失败（不会直连暴露真实 IP）；
+普通代理域名按 fail-open 回退直连，国内域名照常直连。启动 V2RayN 并连上节点即可恢复。
+
 **Q：接管后上不了网？**
 双击 `restore-proxy.cmd`；再确认 V2RayN 本身通：
 `curl -x socks5h://127.0.0.1:10808 https://www.gstatic.com/generate_204`
+如果只是保护域名失败，请确认 V2RayN 已启动；若已手动 `POST /api/proxy {"action":"disable"}` 关闭系统代理，可重新在面板点「接管系统代理」。
 
 **Q：有连接但没数据？**
 浏览器里装了 SwitchyOmega 之类扩展且直连 10808 时不会经过面板；把扩展代理改成 10810 或关掉。
@@ -395,8 +436,9 @@ v2rayn-traffic/
 ├─ restore-proxy.cmd                还原系统代理（不依赖进程）
 ├─ panel.cmd                        Edge --app 独立窗口
 ├─ src/
-│  ├─ watcher.mjs                   看护：跟着 v2rayN.exe 启停面板，托管托盘与悬浮球
+│  ├─ watcher.mjs                   看护：守护面板并始终让系统代理指向面板，托管托盘与悬浮球
 │  ├─ server.js                     HTTP 服务、API、SSE、自动接管与守卫
+│  ├─ proxyguard.js                 系统代理重新接管守卫（每 8 秒）
 │  ├─ relay.js                      SOCKS5 / HTTP CONNECT / HTTP 计数中转
 │  ├─ store.js                      SQLite 存储与聚合
 │  ├─ settings.js                   悬浮球开关、月/日上限与超限判断

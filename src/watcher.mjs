@@ -1,21 +1,22 @@
 /**
- * 看护进程：盯着 V2RayN 的进程，跟着它启动/停止面板。
+ * 看护进程：盯着 V2RayN 的进程，保证面板常驻且系统代理始终指向面板。
  *
- *  - V2RayN 起来   → 拉起面板（面板会自动接管系统代理）
- *  - V2RayN 退出   → 先还原系统代理，再关掉面板
- *  - 面板被误杀    → 2 秒内重新拉起
+ *  - 启动看护       → 拉起面板并幂等接管系统代理（V2RayN 未运行也接管）
+ *  - V2RayN 启动    → 系统代理保持指向面板（不依赖它是否在运行）
+ *  - V2RayN 退出    → 系统代理仍指向面板：保护域名 fail-closed，普通域名按面板分流/fail-open
+ *  - 面板被误杀     → 2 秒内重新拉起并重新接管系统代理
  *
+ * 面板退出（/api/shutdown）时仍由面板还原接管前的系统代理。
  * 由 install-autostart.cmd 注册成登录任务，平时无窗口运行。
  */
 import { spawn, execFile } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, existsSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { startBall, stopBall, isBallAlive } from './ballcontrol.js';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = join(root, 'data');
-mkdirSync(dataDir, { recursive: true });
 const logFile = join(dataDir, 'watcher.log');
 const pidFile = join(dataDir, 'panel.pid');
 const watcherPidFile = join(dataDir, 'watcher.pid');
@@ -26,7 +27,6 @@ const trayVbs = join(root, 'scripts', 'tray-hidden.vbs');
 const PROC = process.env.TRAFFIC_WATCH_PROC || 'v2rayN.exe';
 const INTERVAL = Number(process.env.TRAFFIC_WATCH_INTERVAL || 2000);
 const PANEL_PORT = Number(process.env.TRAFFIC_PORT || 8787);
-const AUTO_CAPTURE = process.env.TRAFFIC_AUTO_CAPTURE === '1';
 const SERVER = join(root, 'src', 'server.js');
 
 function log(message) {
@@ -83,13 +83,15 @@ function isAlive(pid) {
 }
 
 async function startPanel() {
-  log(`启动面板 (autoCapture=${AUTO_CAPTURE})`);
+  log('启动面板');
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', SERVER], {
     cwd: root,
     detached: true,
     windowsHide: true,
     stdio: 'ignore',
-    env: { ...process.env, TRAFFIC_AUTO_CAPTURE: AUTO_CAPTURE ? '1' : '0' },
+    // 看护在面板就绪后统一用幂等 apply 接管；关闭面板自带的 4 秒 capture，
+    // 避免它把已接管的 10810 当成“原值”覆盖掉接管前备份。
+    env: { ...process.env, TRAFFIC_AUTO_CAPTURE: '0' },
   });
   child.unref();
   for (let i = 0; i < 25; i += 1) {
@@ -128,7 +130,7 @@ async function stopPanel(reason) {
   }
 }
 
-/** 调用面板的代理接口：apply（接管）/ disable（关闭系统代理但保留端口） */
+/** 调用面板的代理接口：看护只用 apply（幂等接管），不再调用 disable */
 async function setProxy(action, reason) {
   try {
     const res = await fetch(`http://127.0.0.1:${PANEL_PORT}/api/proxy`, {
@@ -159,18 +161,51 @@ async function killStuckPanel(reason) {
   }
 }
 
-async function tick(state) {
-  const running = await isProcessRunning();
-  const up = await probePanel();
+/**
+ * 启动对齐：面板常驻并始终由面板接管系统代理，不依赖 V2RayN 是否在运行。
+ * 返回更新后的状态；依赖可注入以便离线自检。
+ */
+export async function alignProxy(state = {}, deps = {}) {
+  const checkRunning = deps.isProcessRunning ?? isProcessRunning;
+  const probe = deps.probePanel ?? probePanel;
+  const start = deps.startPanel ?? startPanel;
+  const proxy = deps.setProxy ?? setProxy;
+
+  const running = await checkRunning();
+  let up = await probe();
+  if (!up) up = await start();
+  await proxy(
+    'apply',
+    running
+      ? '启动对齐：V2RayN 在运行，系统代理接管到面板'
+      : '启动对齐：V2RayN 未运行，系统代理仍接管到面板',
+  );
+  return { ...state, running, up };
+}
+
+export async function tick(state, deps = {}) {
+  const checkRunning = deps.isProcessRunning ?? isProcessRunning;
+  const probe = deps.probePanel ?? probePanel;
+  const start = deps.startPanel ?? startPanel;
+  const proxy = deps.setProxy ?? setProxy;
+  const killStuck = deps.killStuckPanel ?? killStuckPanel;
+  const logFn = deps.log ?? log;
+  const now = deps.now ?? (() => Date.now());
+
+  const running = await checkRunning();
+  const up = await probe();
 
   if (up) {
     state.failCount = 0;
     state.startFailures = 0;
-    // V2RayN 启动/退出时切换系统代理；面板和端口保持不动
-    if (running && state.running !== true) {
-      await setProxy('apply', 'V2RayN 已启动，接管系统代理');
-    } else if (!running && state.running === true) {
-      await setProxy('disable', 'V2RayN 已退出，系统改为直连（10810 仍可用）');
+    // 面板和端口保持不动；V2RayN 启动/退出都只是幂等确认系统代理仍指向面板。
+    if (state.running !== running) {
+      await proxy(
+        'apply',
+        running
+          ? 'V2RayN 已启动，系统代理保持指向面板'
+          : 'V2RayN 已退出，系统代理保持指向面板（保护域名 fail-closed）',
+      );
     }
     return { ...state, running, up: true };
   }
@@ -179,7 +214,7 @@ async function tick(state) {
 
   // 连续 3 次失败 → 面板大概率卡死，结束进程后重启
   if (state.failCount >= 3) {
-    const killed = await killStuckPanel('连续 3 次健康检查失败');
+    const killed = await killStuck('连续 3 次健康检查失败');
     state.failCount = 0;
     if (killed) {
       // 卡死进程已清掉，立即重试，不必等退避
@@ -189,26 +224,26 @@ async function tick(state) {
   }
 
   // 重启退避：2s, 4s, 8s, 16s, 32s, 60s 上限，避免每 2 秒拉起一个面板把机器拖死
-  const now = Date.now();
+  const nowMs = now();
   const backoff = Math.min(60_000, 2000 * 2 ** Math.min(state.startFailures ?? 0, 5));
-  if (now - (state.lastStartAt ?? 0) < backoff) {
+  if (nowMs - (state.lastStartAt ?? 0) < backoff) {
     return { ...state, running, up: false };
   }
-  state.lastStartAt = now;
+  state.lastStartAt = nowMs;
 
-  const started = await startPanel();
+  const started = await start();
   if (started) {
     state.startFailures = 0;
     state.failCount = 0;
-    // 面板常驻：即使 V2RayN 没开，10810 也要在监听，命令行才能"永远指向它"
-    if (running) await setProxy('apply', '面板已启动，接管系统代理');
-    else await setProxy('disable', '面板已启动，V2RayN 未运行，系统代理关闭');
+    // 面板常驻：即使 V2RayN 没开，10810 也要在监听，系统代理也要始终指向它。
+    if (running) await proxy('apply', '面板已启动，接管系统代理');
+    else await proxy('apply', '面板已启动（V2RayN 未运行），系统代理仍指向面板');
     return { ...state, running, up: true };
   }
 
   state.startFailures = (state.startFailures ?? 0) + 1;
   const next = Math.min(60_000, 2000 * 2 ** Math.min(state.startFailures, 5)) / 1000;
-  log(`面板启动失败（第 ${state.startFailures} 次），${next}s 后重试`);
+  logFn(`面板启动失败（第 ${state.startFailures} 次），${next}s 后重试`);
   return { ...state, running, up: false };
 }
 
@@ -278,6 +313,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 async function main() {
+  mkdirSync(dataDir, { recursive: true });
   // 单实例：避免重复点 start-watch.cmd 拉起多个看护
   const existing = readPanelPidFrom(watcherPidFile);
   if (existing && isAlive(existing)) {
@@ -293,15 +329,10 @@ async function main() {
     }
   });
 
-  log(`看护启动 | 目标进程=${PROC} | 面板端口=${PANEL_PORT} | 自动接管=${AUTO_CAPTURE}`);
+  log(`看护启动 | 目标进程=${PROC} | 面板端口=${PANEL_PORT} | 系统代理=始终由面板接管`);
   let state = { running: null, up: null };
-  // 先对齐一次当前状态：面板常驻，系统代理跟着 V2RayN 走
-  const running = await isProcessRunning();
-  let up = await probePanel();
-  if (!up) up = await startPanel();
-  if (running) await setProxy('apply', '启动时对齐：V2RayN 在运行');
-  else await setProxy('disable', '启动时对齐：V2RayN 未运行');
-  state = { running, up };
+  // 先对齐一次当前状态：面板常驻并始终接管系统代理（V2RayN 未运行也接管）
+  state = await alignProxy(state);
 
   ensureTray();
   await ensureBall();
@@ -326,4 +357,7 @@ async function main() {
   }, INTERVAL);
 }
 
-main();
+// 作为脚本直接运行时才进入主循环；被自检脚本 import 时只暴露纯逻辑。
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main();
+}
