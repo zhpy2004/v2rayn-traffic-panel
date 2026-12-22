@@ -32,6 +32,18 @@ export const DEFAULT_BYPASS = [
   '*.msftncsi.com',
 ];
 
+/**
+ * 默认绝不直连域名（fail-closed）：Claude 相关父域。
+ * 命中这些域名（含子域）的连接永远走代理；上游不可用时直接失败，绝不回退直连。
+ */
+export const DEFAULT_FAIL_CLOSED = [
+  'anthropic.com',
+  'claude.ai',
+  'claude.com',
+  'claudeusercontent.com',
+  'claudemcpcontent.com',
+];
+
 /** 面板内分流规则：面板自己决定直连还是交给 V2RayN（V2RayN 建议设全局） */
 export const DEFAULT_ROUTING = {
   enabled: true,
@@ -41,6 +53,7 @@ export const DEFAULT_ROUTING = {
   proxyCategories: ['google'],
   directDomains: [...DEFAULT_BYPASS],
   proxyDomains: ['anthropic.com', 'claude.ai', 'cursor.sh', 'cursor.com', 'cursorapi.com', 'cursor-cdn.com'],
+  failClosedDomains: [...DEFAULT_FAIL_CLOSED],
 };
 
 export const DEFAULT_SETTINGS = {
@@ -108,6 +121,10 @@ export function normalizeRouting(input) {
     proxyDomains: normalizeBypass(
       Array.isArray(src.proxyDomains) ? src.proxyDomains : base.proxyDomains,
       base.proxyDomains,
+    ),
+    failClosedDomains: normalizeBypass(
+      Array.isArray(src.failClosedDomains) ? src.failClosedDomains : base.failClosedDomains,
+      base.failClosedDomains,
     ),
   };
 }

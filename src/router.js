@@ -2,6 +2,7 @@
  * 面板内分流：决定一条连接是「直连」还是「交给 V2RayN 走节点」。
  *
  * 优先级（与 V2RayN 的写法习惯一致）：
+ *   0. failClosedDomains（绝不直连，始终走代理，不受分流总开关与全局 failOpen 影响）
  *   1. proxyDomains（显式走代理，如 anthropic / cursor）
  *   2. directDomains（显式直连，如微软系）
  *   3. proxyCategories（geosite 分类，如 google）
@@ -10,6 +11,7 @@
  */
 import { statSync } from 'node:fs';
 import { loadGeosite, buildMatcher } from './geo.js';
+import { DEFAULT_FAIL_CLOSED, normalizeBypass } from './settings.js';
 
 const CACHE = { file: '', mtime: 0, size: 0, sites: null };
 
@@ -26,10 +28,23 @@ function loadCached(file) {
   return sites;
 }
 
+/** 规范化用于匹配的 host：去空白、小写、去端口、忽略尾点 */
+function normalizeHost(host) {
+  let h = String(host ?? '').trim().toLowerCase();
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']');
+    if (end > 0) h = h.slice(1, end);
+  } else {
+    const idx = h.lastIndexOf(':');
+    if (idx > 0 && h.indexOf(':') === idx && /^\d+$/.test(h.slice(idx + 1))) h = h.slice(0, idx);
+  }
+  return h.replace(/\.$/, '');
+}
+
 /** 匹配显式域名列表：`example.com` 与 `*.example.com` 都按后缀匹配 */
 export function matchDomainList(list, host) {
   if (!Array.isArray(list) || list.length === 0) return false;
-  const h = String(host).toLowerCase().replace(/\.$/, '');
+  const h = normalizeHost(host);
   for (const raw of list) {
     const pat = String(raw).trim().toLowerCase();
     if (!pat) continue;
@@ -42,6 +57,7 @@ export function matchDomainList(list, host) {
 export class Router {
   constructor() {
     this.settings = null;
+    this.failClosedDomains = [...DEFAULT_FAIL_CLOSED];
     this.directMatcher = null;
     this.proxyMatcher = null;
     this.file = '';
@@ -53,6 +69,9 @@ export class Router {
   configure(settings) {
     const routing = settings?.routing ?? {};
     this.settings = routing;
+    this.failClosedDomains = Array.isArray(routing.failClosedDomains)
+      ? normalizeBypass(routing.failClosedDomains, DEFAULT_FAIL_CLOSED)
+      : [...DEFAULT_FAIL_CLOSED];
     this.error = null;
 
     if (!routing.enabled) {
@@ -83,20 +102,34 @@ export class Router {
     return this.status();
   }
 
+  /** host 是否命中「绝不直连」保护列表 */
+  isFailClosed(host) {
+    return matchDomainList(this.failClosedDomains, host);
+  }
+
   decide(host) {
+    const h = normalizeHost(host);
+    if (this.isFailClosed(h)) return 'proxy';
+
     const routing = this.settings;
     if (!routing || !routing.enabled) return 'proxy';
 
-    if (matchDomainList(routing.proxyDomains, host)) return 'proxy';
-    if (matchDomainList(routing.directDomains, host)) return 'direct';
-    if (this.proxyMatcher?.match(host)) return 'proxy';
-    if (this.directMatcher?.match(host)) return 'direct';
+    if (matchDomainList(routing.proxyDomains, h)) return 'proxy';
+    if (matchDomainList(routing.directDomains, h)) return 'direct';
+    if (this.proxyMatcher?.match(h)) return 'proxy';
+    if (this.directMatcher?.match(h)) return 'direct';
     return 'proxy';
   }
 
-  /** 上游不可用时是否允许回退直连 */
-  canFailOpen() {
+  /** 按 host 判断上游不可用时是否允许回退直连：保护域名永远禁止 */
+  failOpen(host) {
+    if (this.isFailClosed(host)) return false;
     return Boolean(this.settings?.failOpen);
+  }
+
+  /** 兼容旧调用：带 host 时按保护列表判断，不带时等同全局开关 */
+  canFailOpen(host) {
+    return this.failOpen(host);
   }
 
   status() {
@@ -106,6 +139,7 @@ export class Router {
       error: this.error,
       loaded: Boolean(this.directMatcher || this.proxyMatcher),
       loadedAt: this.loadedAt,
+      failClosedDomains: [...this.failClosedDomains],
       direct: this.directMatcher
         ? { categories: this.directMatcher.categories, size: this.directMatcher.size, counts: this.directMatcher.counts }
         : null,

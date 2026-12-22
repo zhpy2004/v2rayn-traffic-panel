@@ -351,8 +351,17 @@ export class TrafficRelay extends EventEmitter {
             upstreamPort: this.upstreamPort,
           });
         } else {
-          // 只有确认上游真的不可用才回退直连；上游只是慢就不回退，否则「慢」会变成「卡死」
-          const upstreamAlive = this.failOpen() ? await this.probeUpstream() : true;
+          // 按目标 host 判断是否允许 fail-open：保护域名永远禁止，其余沿用全局开关。
+          // 只有确认上游真的不可用才回退直连；上游只是慢就不回退，否则「慢」会变成「卡死」。
+          const allowFailOpen = Boolean(this.failOpen(hs.host));
+          if (!allowFailOpen) {
+            const denied = new Error(
+              `fail-closed: fail-open refused for ${hs.host} (protected domain or fail-open disabled): ${err.message}`,
+            );
+            denied.failClosed = true;
+            throw denied;
+          }
+          const upstreamAlive = await this.probeUpstream();
           if (upstreamAlive) throw err;
           this.emit('debug', { message: `upstream down for ${hs.host}: ${err.message}; fail-open to direct` });
           route = 'direct';
@@ -415,7 +424,12 @@ export class TrafficRelay extends EventEmitter {
       client.once('error', done);
       upstream.once('error', done);
     } catch (err) {
-      this.emit('debug', { message: err instanceof Error ? err.message : String(err), proto: record.proto });
+      const info = { message: err instanceof Error ? err.message : String(err), proto: record.proto };
+      if (err?.failClosed) {
+        info.reason = 'fail-closed';
+        info.host = record.host;
+      }
+      this.emit('debug', info);
       try {
         if (hs?.kind === 'socks5') client.write(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
         else if (hs?.kind === 'connect') client.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');

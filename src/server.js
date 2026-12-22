@@ -33,7 +33,7 @@ const relay = new TrafficRelay({
   upstreamPort: config.upstreamPort,
   maxConnections: config.maxConnections,
   decideRoute: (host) => router.decide(host),
-  failOpen: () => router.canFailOpen(),
+  failOpen: (host) => router.failOpen(host),
   probeUpstream: () => probeUpstream({ timeout: 500 }),
 });
 
@@ -303,11 +303,18 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
       });
     }
 
-    // 调试：给定域名看会走直连还是代理
+    // 调试：给定域名看会走直连还是代理，以及是否命中 fail-closed 保护
     if (pathname === '/api/route' && req.method === 'GET') {
       const host = (url.searchParams.get('host') ?? '').trim();
       if (!host) return json(res, { ok: false, error: 'host 必填' }, 400);
-      return json(res, { ok: true, host, route: router.decide(host), routing: { ...router.status(), geositePath: geositeResolved } });
+      return json(res, {
+        ok: true,
+        host,
+        route: router.decide(host),
+        failClosed: router.isFailClosed(host),
+        failOpenAllowed: router.failOpen(host),
+        routing: { ...router.status(), geositePath: geositeResolved },
+      });
     }
 
     if (pathname === '/api/settings' && req.method === 'GET') {

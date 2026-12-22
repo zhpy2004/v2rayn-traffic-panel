@@ -110,6 +110,7 @@ function fillRouting() {
   $('#routing-geosite').value = r.geositePath ?? '';
   $('#routing-direct-cats').value = (r.directCategories ?? []).join(', ');
   $('#routing-proxy-cats').value = (r.proxyCategories ?? []).join(', ');
+  $('#routing-failclosed-domains').value = (r.failClosedDomains ?? []).join('\n');
   $('#routing-direct-domains').value = (r.directDomains ?? []).join('\n');
   $('#routing-proxy-domains').value = (r.proxyDomains ?? []).join('\n');
   renderRoutingStatus(state.routingStatus);
@@ -124,6 +125,7 @@ function renderRoutingStatus(routing) {
   }
   const detected = state.routingStatus?.geositePath ?? '';
   const geo = detected ? `geosite: ${detected}` : 'geosite: 未找到（只按域名列表分流）';
+  const protectedCount = Array.isArray(routing.failClosedDomains) ? routing.failClosedDomains.length : 0;
   if (routing.error) {
     el.textContent = `⚠ ${routing.error}`;
     el.style.color = '#ffb3b3';
@@ -131,7 +133,7 @@ function renderRoutingStatus(routing) {
   }
   el.style.color = '';
   if (!routing.enabled) {
-    el.textContent = '未启用：所有流量交给 V2RayN';
+    el.textContent = `未启用分流（所有流量交给 V2RayN）；绝不直连域名 ${protectedCount} 个仍强制走代理`;
     return;
   }
   const d = routing.direct
@@ -140,9 +142,10 @@ function renderRoutingStatus(routing) {
   const p = routing.proxy
     ? ` · 强制代理 ${routing.proxy.categories.join('/')}（${routing.proxy.size.toLocaleString()} 条）`
     : '';
+  const fc = ` · 绝不直连 ${protectedCount} 个`;
   const mode = state.v2rayNRouting;
   const modeText = mode ? ` · V2RayN 路由：${mode}${/全局/.test(mode) ? '' : '（建议改为全局）'}` : '';
-  el.textContent = `${d}${p} · ${geo}${modeText}`;
+  el.textContent = `${d}${p}${fc} · ${geo}${modeText}`;
 }
 
 function readRoutingForm() {
@@ -153,6 +156,7 @@ function readRoutingForm() {
     geositePath: $('#routing-geosite').value.trim(),
     directCategories: split($('#routing-direct-cats').value, ','),
     proxyCategories: split($('#routing-proxy-cats').value, ','),
+    failClosedDomains: split($('#routing-failclosed-domains').value, /\r?\n/),
     directDomains: split($('#routing-direct-domains').value, /\r?\n/),
     proxyDomains: split($('#routing-proxy-domains').value, /\r?\n/),
   };

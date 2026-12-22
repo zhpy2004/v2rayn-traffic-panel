@@ -46,12 +46,12 @@
     }
     .route-grid input:focus { outline: 1px solid rgba(91,140,255,.6); }
     .block-label { display: block; font-size: 12.5px; color: var(--muted); margin: 12px 0 5px; }
-    #routing-direct-domains, #routing-proxy-domains {
+    #routing-direct-domains, #routing-proxy-domains, #routing-failclosed-domains {
       width: 100%; background: #0d1220; color: #cfe0ff; border: 1px solid var(--line);
       border-radius: 10px; padding: 9px 11px; font-family: "Cascadia Mono", Consolas, monospace;
       font-size: 12px; line-height: 1.5; resize: vertical;
     }
-    #routing-direct-domains:focus, #routing-proxy-domains:focus { outline: 1px solid rgba(91,140,255,.6); }
+    #routing-direct-domains:focus, #routing-proxy-domains:focus, #routing-failclosed-domains:focus { outline: 1px solid rgba(91,140,255,.6); }
     .footnote code, #appearance { font-family: "Cascadia Mono", Consolas, monospace; }
     .opacity-row { display: flex; align-items: center; gap: 12px; margin: 14px 0 12px; }
     .opacity-row label { font-size: 12.5px; color: var(--muted); width: 58px; }
@@ -169,6 +169,7 @@
           <p class="muted">
             V2RayN 没开时，面板的 10810 端口仍然可用（自动回退直连）。这样命令行/工具写死
             <code>127.0.0.1:10810</code> 也不会因为代理没开而断网。
+            下方「绝不直连域名」不受此开关影响，命中时永远不回退直连。
           </p>
         </div>
         <label class="switch">
@@ -186,10 +187,18 @@
         <input type="text" id="routing-proxy-cats" placeholder="google" />
       </div>
 
+      <label class="block-label" for="routing-failclosed-domains">绝不直连域名（fail-closed，每行一个，支持 *.example.com）</label>
+      <textarea id="routing-failclosed-domains" rows="4" spellcheck="false"></textarea>
+      <p class="footnote" style="margin-top: 4px">
+        命中这些域名的连接<strong>永远走代理</strong>：即使关闭「启用面板分流」也生效；上游不可用时直接失败，绝不回退直连。
+        默认包含 Claude 相关父域：<code>anthropic.com</code> <code>claude.ai</code> <code>claude.com</code>
+        <code>claudeusercontent.com</code> <code>claudemcpcontent.com</code>。
+      </p>
+
       <label class="block-label" for="routing-direct-domains">直连域名（每行一个，支持 *.example.com）</label>
       <textarea id="routing-direct-domains" rows="6" spellcheck="false"></textarea>
 
-      <label class="block-label" for="routing-proxy-domains">强制代理域名（优先级最高，如 anthropic / cursor）</label>
+      <label class="block-label" for="routing-proxy-domains">强制代理域名（如 anthropic / cursor）</label>
       <textarea id="routing-proxy-domains" rows="4" spellcheck="false"></textarea>
 
       <div class="appearance-actions">
@@ -197,7 +206,7 @@
         <span id="routing-msg" class="muted"></span>
       </div>
       <p class="footnote">
-        规则优先级：强制代理域名 → 直连域名 → 强制代理分类 → 直连分类 → 默认走代理。
+        规则优先级：绝不直连域名（fail-closed，始终走代理）→ 强制代理域名 → 直连域名 → 强制代理分类 → 直连分类 → 默认走代理。
         国内域名来自 V2RayN 自带的 <code>geosite.dat</code>（cn 分类约 9 万条），不用手工维护。
       </p>
     </section>
