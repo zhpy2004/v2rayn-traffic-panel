@@ -12,6 +12,7 @@ import { openStore, localDay, monthStart } from './store.js';
 import { TrafficRelay } from './relay.js';
 import { readSettings, writeSettings, computeAlerts } from './settings.js';
 import { Router } from './router.js';
+import { createProxyGuard } from './proxyguard.js';
 import { findV2RayNExe, readRoutingMode } from './v2rayn.js';
 import { startBall, stopBall } from './ballcontrol.js';
 import {
@@ -450,6 +451,9 @@ async function main() {
     } catch (err) {
       console.error(`[ball] 启动失败：${err.message}`);
     }
+    // 重新接管守卫始终启动：只有已接管（存在 proxy.original）时才检查/接管，
+    // 手动接管与看护模式下都生效；未接管时不读取也不改写系统代理。
+    startProxyGuard();
     if (process.env.TRAFFIC_AUTO_CAPTURE === '1') {
       // 等 V2RayN 自己先把系统代理写好，再接管，避免刚起来就被它覆盖
       setTimeout(async () => {
@@ -460,7 +464,6 @@ async function main() {
           console.error(`[proxy] 自动接管失败：${err.message}`);
         }
       }, 4000);
-      startProxyGuard();
     }
     if (process.env.TRAFFIC_OPEN === '1') {
       spawn('cmd.exe', ['/c', 'start', '', `http://${config.bindHost}:${config.port}`], {
@@ -474,23 +477,19 @@ async function main() {
 
 /**
  * 接管状态下，V2RayN 可能又把系统代理改回 10808。
- * 只在「当前值正好是 V2RayN 的入站地址」时重新接管：用户主动还原（备份被删）
- * 或改成别的代理时不抢。
+ * 守卫只在「当前值正好是 V2RayN 的入站地址」时重新接管：用户主动还原（备份被删）、
+ * 关闭系统代理或改成别的代理时不抢；未接管时守卫不做任何系统代理读写。
  */
+let proxyGuard = null;
 function startProxyGuard() {
-  const upstream = `${config.upstreamHost}:${config.upstreamPort}`;
-  setInterval(async () => {
-    if (!store.meta.get('proxy.original')) return;
-    try {
-      const proxy = await readSystemProxy();
-      if (proxy.enabled && proxy.server === upstream) {
-        await captureSystemProxy(store, config.relayPort, effectiveBypass(readSettings(store)));
-        console.log('[guard] 系统代理被改回 V2RayN，已重新接管');
-      }
-    } catch {
-      /* 忽略单次失败 */
-    }
-  }, 8000).unref();
+  if (proxyGuard) return;
+  proxyGuard = createProxyGuard({
+    store,
+    upstream: `${config.upstreamHost}:${config.upstreamPort}`,
+    readProxy: readSystemProxy,
+    recapture: () => captureSystemProxy(store, config.relayPort, effectiveBypass(readSettings(store))),
+    log: (message) => console.log(message),
+  });
 }
 
 let closing = false;
@@ -504,6 +503,7 @@ async function shutdown() {
   }
   for (const res of sseClients) res.end();
   sseClients.clear();
+  proxyGuard?.stop();
   await relay.stop().catch(() => {});
   try {
     unlinkSync(pidFile);
