@@ -80,18 +80,6 @@ async function loadOverview() {
   render();
 }
 
-async function post(path, action) {
-  const res = await fetch(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ action }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
-  await loadOverview();
-  return data;
-}
-
 /* ---------------- 渲染 ---------------- */
 
 function setPill(role, text, level) {
@@ -135,20 +123,15 @@ function renderStatus() {
     ? `当前指向 ${status.proxy.server || '(空)'}${status.proxy.captured ? ' · 已备份原值' : ''}`
     : `未启用${status.proxy.server ? ` · 记录值 ${status.proxy.server}` : ''}`;
 
-  const btnRelay = $('#btn-relay');
-  btnRelay.textContent = status.relay.running ? '停止' : '启动';
-  btnRelay.classList.toggle('primary', !status.relay.running);
-  $('#btn-restore').disabled = !status.proxy.captured;
-
   let hint;
-  if (!status.upstream.reachable) {
-    hint = '没有连上 V2RayN 的 10808 入站，请先启动 V2RayN 并连上一个节点。';
-  } else if (!status.proxy.captured) {
-    hint = '点「接管系统代理」，把系统流量引到中转端口，面板才开始按站点计数。';
+  if (!status.proxy.captured) {
+    hint = '系统代理由面板启动时自动接管；当前尚未捕获，可尝试重启面板（仅卸载时会还原系统代理）。';
   } else if (!pointing) {
-    hint = `系统代理已被改成 ${status.proxy.server || '(空)'}（通常是 V2RayN 重新接管了）。在 V2RayN 里关闭「系统代理」或选「不改变系统代理」，再点一次接管。`;
+    hint = `系统代理当前指向 ${status.proxy.server || '(空)'}，看护/守卫会自动改回面板 127.0.0.1:10810；建议在 V2RayN 里选「不改变系统代理」。`;
+  } else if (!status.upstream.reachable) {
+    hint = '系统代理已常驻面板 10810；V2RayN 未连接，保护域名会直接失败，普通代理域名按 fail-open，国内域名直连。';
   } else {
-    hint = '正在统计。建议在 V2RayN 设置 → 系统代理 里选「不改变系统代理」，避免它把系统代理改回 10808。';
+    hint = '正在统计。系统代理常驻面板 127.0.0.1:10810（仅卸载时还原）；建议在 V2RayN 设置 → 系统代理 里选「不改变系统代理」。';
   }
   $('#hint').textContent = hint;
 }
@@ -414,31 +397,6 @@ function bindTrendTooltip() {
 /* ---------------- 事件 ---------------- */
 
 function bindControls() {
-  $('#btn-relay').addEventListener('click', async () => {
-    const running = state.overview?.status.relay.running;
-    try {
-      await post('/api/relay', running ? 'stop' : 'start');
-    } catch (err) {
-      alert(`操作失败：${err.message}`);
-    }
-  });
-
-  $('#btn-capture').addEventListener('click', async () => {
-    try {
-      await post('/api/proxy', 'capture');
-    } catch (err) {
-      alert(`接管失败：${err.message}`);
-    }
-  });
-
-  $('#btn-restore').addEventListener('click', async () => {
-    try {
-      await post('/api/proxy', 'restore');
-    } catch (err) {
-      alert(`还原失败：${err.message}`);
-    }
-  });
-
   $('#rank-period').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-period]');
     if (!btn) return;

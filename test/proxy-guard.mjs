@@ -3,14 +3,15 @@
  *
  * 用假的 store / readProxy / recapture 驱动真实的守卫逻辑，覆盖：
  *  1. 已接管（有 proxy.original）+ 系统代理被改回 10808 → 自动重新接管到 10810
- *  2. 未接管（无备份）→ 不读取也不改写系统代理
- *  3. 用户手动还原（删除备份）→ 不再抢回
+ *  2. 未接管（无备份，如卸载后）→ 不读取也不改写系统代理
+ *  3. 接管标记被清除（卸载还原）→ 不再抢回
  *  4. 系统代理关闭 / 指向其他地址 → 不改写
  *  5. 定时轮询
  *  6. 注入 isCaptured 回调（守卫不直接读 store.meta）
  *  7. suspend/resume：还原期间暂停守卫，不在窗口期抢回
  *  8. 还原与守卫竞态：慢速 notify 前先删除接管标记，in-flight 检查不再重新接管
  *  9. stop 后 in-flight 检查也不会重新接管
+ * 10. 守卫重接管只 apply，不覆盖接管前备份
  */
 import assert from 'node:assert/strict';
 import { createProxyGuard, PROXY_GUARD_INTERVAL_MS } from '../src/proxyguard.js';
@@ -44,7 +45,7 @@ function makeHarness({ backup = true, enabled = true, server = UPSTREAM } = {}) 
       state.recaptures.push({ ...proxy });
       proxy.enabled = true;
       proxy.server = RELAY;
-      meta.set('proxy.original', JSON.stringify({ enabled: true, server: RELAY, override: '' }));
+      // 幂等重接管不覆盖接管前备份（与 applyCapture 行为一致）
     },
     intervalMs: 20,
     log: (message) => logs.push(message),
@@ -62,6 +63,11 @@ async function main() {
     assert.equal(h.state.recaptures.length, 1, '改回 10808 后应立即重新接管');
     assert.equal(h.state.recaptures[0].server, UPSTREAM);
     assert.equal(h.proxy.server, RELAY, '重新接管后系统代理应指向面板中转');
+    assert.equal(
+      JSON.parse(h.meta.get('proxy.original')).server,
+      UPSTREAM,
+      '守卫重接管不应覆盖接管前备份',
+    );
     assert.ok(h.logs.some((m) => m.includes('重新接管')), '应记录重新接管日志');
     // 已经接管到 10810 后继续轮询不应重复触发
     await h.guard.check();
@@ -82,17 +88,17 @@ async function main() {
     console.log('  ✓ 无接管备份：不读取、不接管、不改写');
   }
 
-  // --- 3. 用户手动还原（删除备份）→ 不再抢回 ---
+  // --- 3. 接管标记被清除（卸载还原）→ 不再抢回 ---
   {
     const h = makeHarness();
-    h.meta.delete('proxy.original'); // 等价于面板 restore：删除备份
+    h.meta.delete('proxy.original'); // 等价于卸载还原脚本清除接管标记
     await h.guard.check();
     await wait(60);
-    assert.equal(h.state.reads, 0, '备份被删除后不应再读取系统代理');
-    assert.equal(h.state.recaptures.length, 0, '备份被删除后不应抢回');
-    assert.equal(h.proxy.server, UPSTREAM, '用户还原后的代理不应被改写');
+    assert.equal(h.state.reads, 0, '备份被清除后不应再读取系统代理');
+    assert.equal(h.state.recaptures.length, 0, '备份被清除后不应抢回');
+    assert.equal(h.proxy.server, UPSTREAM, '卸载还原后的代理不应被改写');
     h.guard.stop();
-    console.log('  ✓ 用户手动还原（删除备份）：守卫不再抢回');
+    console.log('  ✓ 接管标记被清除（卸载还原）：守卫不再抢回');
   }
 
   // --- 4. 系统代理关闭 / 指向其他地址 → 不改写 ---

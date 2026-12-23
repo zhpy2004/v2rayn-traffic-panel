@@ -1,22 +1,26 @@
 /**
  * A2 离线/本地冒烟（不触碰真实面板 8787/10810、真实注册表、真实 V2RayN 与真实 data）：
- * 用临时数据库/临时 PID 文件 + 随机回环端口启动真实 server.js（TRAFFIC_SAFE_MODE=1），验证：
- *  - /api/route?host=claude.ai 返回 route=proxy、failClosed=true、failOpenAllowed=false
- *  - /api/settings 返回 settings.routing.failClosedDomains，/api/overview 返回 routing.failClosedDomains
- *  - 设置页（无头 Edge，若本机可用）可查看、编辑并保存「绝不直连域名」，保存后立即对 /api/route 生效
- *  - 直接 POST /api/settings 也可保存规范化列表并改变 fail-open 判定
- *  - 安全模式下 /api/proxy 写操作被拒绝（返回 403，不写注册表）
+ * 用临时数据库/临时 PID 文件 + 随机回环端口启动真实 server.js，覆盖：
+ *  - TRAFFIC_SAFE_MODE=1：/api/route、/api/settings、/api/overview、设置页、系统代理写操作全部跳过
+ *  - 首页不再出现「接管系统代理 / 还原 / 启动停止中转」按钮，只读状态胶囊保留
+ *  - /api/proxy 仅保留内部 action=apply；capture/restore/disable 与 /api/relay start/stop 返回 4xx
+ *  - 非安全模式（注入假系统代理适配）：启动自动 ensure 系统代理=10810 并保存原值备份；
+ *    重复启动只 apply 不覆盖备份；/api/shutdown 不还原、不清理备份
  */
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { openStore } from '../src/store.js';
+import { writeSettings } from '../src/settings.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
+const FAKE_IO = pathToFileURL(join(ROOT, 'test', 'fake-system-proxy-io.mjs')).href;
 const CLAUDE_DEFAULTS = ['anthropic.com', 'claude.ai', 'claude.com', 'claudeusercontent.com', 'claudemcpcontent.com'];
+const UPSTREAM = '127.0.0.1:10808';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function getFreePort(exclude = []) {
@@ -43,6 +47,24 @@ async function getJson(url, options) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => null);
   return { status: res.status, data };
+}
+
+async function waitFor(fn, timeout = 6000, label = 'waitFor') {
+  const started = Date.now();
+  for (;;) {
+    const value = await fn();
+    if (value) return value;
+    if (Date.now() - started > timeout) throw new Error(`${label} timeout`);
+    await sleep(120);
+  }
+}
+
+function writeFakeState(file, proxy) {
+  writeFileSync(file, JSON.stringify({ proxy, ops: [] }, null, 2), 'utf8');
+}
+
+function readFakeState(file) {
+  return JSON.parse(readFileSync(file, 'utf8'));
 }
 
 function cdpClient(wsUrl) {
@@ -79,9 +101,9 @@ function cdpClient(wsUrl) {
   };
 }
 
-async function testSettingsPageWithBrowser(base, edgePath, tempRoot, ports) {
+async function testPagesWithBrowser(base, edgePath, tempRoot, ports) {
   if (!edgePath) {
-    console.log('  - 未找到 Edge，跳过无头浏览器设置页冒烟（HTTP 静态与 API 检查已通过）');
+    console.log('  - 未找到 Edge，跳过无头浏览器页面冒烟（HTTP 静态与 API 检查已通过）');
     return false;
   }
   const cdpPort = await getFreePort([...ports, 8787, 10810]);
@@ -190,6 +212,32 @@ async function testSettingsPageWithBrowser(base, edgePath, tempRoot, ports) {
     assert.equal(route.data.failClosed, true);
     assert.equal(route.data.failOpenAllowed, false);
     console.log('  ✓ 设置页（无头 Edge）：编辑并保存后回填、持久化且 /api/route 立即生效');
+
+    // 首页：旧控制按钮已移除，只读状态胶囊保留
+    await client.send('Page.navigate', { url: `${base}/` });
+    let home = null;
+    for (let i = 0; i < 100; i += 1) {
+      const raw = await evaluate(`JSON.stringify({
+        ready: document.readyState,
+        legacyButtons: ['btn-relay', 'btn-capture', 'btn-restore'].filter((id) => document.getElementById(id)),
+        pills: [...document.querySelectorAll('.pills .pill[data-role]')].map((el) => el.dataset.role),
+        buttonTexts: [...document.querySelectorAll('button')].map((el) => el.textContent.trim()),
+        hint: document.querySelector('#hint')?.textContent ?? '',
+        proxyDesc: document.querySelector('#proxy-desc')?.textContent ?? '',
+      })`);
+      home = JSON.parse(raw);
+      if (home.ready === 'complete' && home.hint && home.hint !== '读取中…' && home.proxyDesc !== '读取中…') break;
+      await sleep(150);
+    }
+    assert.deepEqual(home.legacyButtons, [], '首页不应再出现旧控制按钮');
+    for (const role of ['relay', 'v2rayn', 'proxy']) {
+      assert.ok(home.pills.includes(role), `首页应保留只读状态胶囊 ${role}`);
+    }
+    for (const text of home.buttonTexts) {
+      assert.doesNotMatch(text, /接管系统代理|还原|停止中继|启动中继|^启动$|^停止$/, `首页不应保留旧控制按钮文案: ${text}`);
+    }
+    assert.ok(home.hint.length > 0, '首页应显示状态提示');
+    console.log('  ✓ 首页（无头 Edge）：无旧控制按钮，只读状态胶囊与提示保留');
     return true;
   } finally {
     client?.close();
@@ -197,36 +245,49 @@ async function testSettingsPageWithBrowser(base, edgePath, tempRoot, ports) {
   }
 }
 
-async function main() {
-  const tempRoot = mkdtempSync(join(tmpdir(), 'v2rayn-server-smoke-'));
-  const excluded = [8787, 10810];
-  const httpPort = await getFreePort(excluded);
-  const relayPort = await getFreePort([...excluded, httpPort]);
-  const deadPort = await getFreePort([...excluded, httpPort, relayPort]);
-  const cdpPortReserve = await getFreePort([...excluded, httpPort, relayPort, deadPort]);
-  const dbFile = join(tempRoot, 'traffic.db');
-  const pidFile = join(tempRoot, 'panel.pid');
-  const base = `http://127.0.0.1:${httpPort}`;
+async function startPanel({
+  tempRoot,
+  label,
+  safeMode,
+  ports,
+  geositeFile,
+  initialProxy,
+}) {
+  const [httpPort, relayPort, upstreamPort] = ports;
+  const dbFile = join(tempRoot, `${label}.db`);
+  const pidFile = join(tempRoot, `${label}.pid`);
+  const stateFile = join(tempRoot, `${label}.proxy-state.json`);
+  const backupFile = join(tempRoot, `${label}.proxy-original.json`);
+  writeFakeState(stateFile, initialProxy);
+
+  const seed = openStore(dbFile);
+  try {
+    writeSettings(seed, { ballEnabled: false });
+  } finally {
+    seed.close();
+  }
 
   const env = {
     ...process.env,
     TRAFFIC_PORT: String(httpPort),
     TRAFFIC_RELAY_PORT: String(relayPort),
     TRAFFIC_UPSTREAM_HOST: '127.0.0.1',
-    TRAFFIC_UPSTREAM_PORT: String(deadPort),
+    TRAFFIC_UPSTREAM_PORT: String(upstreamPort),
     TRAFFIC_BIND: '127.0.0.1',
     TRAFFIC_DB: dbFile,
     TRAFFIC_PID_FILE: pidFile,
-    TRAFFIC_SAFE_MODE: '1',
-    TRAFFIC_AUTO_CAPTURE: '0',
+    TRAFFIC_SAFE_MODE: safeMode ? '1' : '0',
     TRAFFIC_OPEN: '0',
-    GEOSITE_PATH: '',
+    GEOSITE_PATH: geositeFile,
+    TRAFFIC_FAKE_PROXY_STATE: stateFile,
+    TRAFFIC_FAKE_PROXY_BACKUP_FILE: backupFile,
   };
   delete env.TRAFFIC_DEBUG;
+  delete env.TRAFFIC_AUTO_CAPTURE;
 
   const child = spawn(
     process.execPath,
-    ['--disable-warning=ExperimentalWarning', join(ROOT, 'src', 'server.js')],
+    ['--disable-warning=ExperimentalWarning', '--import', FAKE_IO, join(ROOT, 'src', 'server.js')],
     { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
   );
   let stdout = '';
@@ -238,26 +299,78 @@ async function main() {
     stderr += chunk.toString('utf8');
   });
 
-  try {
-    let healthy = false;
-    for (let i = 0; i < 80; i += 1) {
-      if (child.exitCode !== null) break;
+  const base = `http://127.0.0.1:${httpPort}`;
+  const instance = {
+    child,
+    base,
+    httpPort,
+    relayPort,
+    upstreamPort,
+    dbFile,
+    pidFile,
+    stateFile,
+    backupFile,
+    getStdout: () => stdout,
+    getStderr: () => stderr,
+    async stop() {
       try {
-        const res = await fetch(`${base}/api/health`);
-        if (res.ok) {
-          healthy = true;
-          break;
-        }
+        await fetch(`${base}/api/shutdown`, { method: 'POST' });
       } catch {
-        /* 还没起来 */
+        /* 已退出 */
       }
-      await sleep(150);
+      await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(4000)]);
+      if (child.exitCode === null) child.kill();
+    },
+  };
+
+  let healthy = false;
+  for (let i = 0; i < 80; i += 1) {
+    if (child.exitCode !== null) break;
+    try {
+      const res = await fetch(`${base}/api/health`);
+      if (res.ok) {
+        healthy = true;
+        break;
+      }
+    } catch {
+      /* 还没起来 */
     }
-    if (!healthy) {
-      throw new Error(`隔离面板未就绪: exit=${child.exitCode} stdout=${stdout} stderr=${stderr}`);
-    }
-    assert.equal(existsSync(pidFile), true, '临时 PID 文件应写入临时目录而不是真实 data');
-    console.log(`  ✓ 隔离面板已启动: http=${httpPort} relay=${relayPort} db=${dbFile}`);
+    await sleep(150);
+  }
+  if (!healthy) {
+    if (child.exitCode === null) child.kill();
+    throw new Error(`隔离面板 ${label} 未就绪: exit=${child.exitCode} stdout=${stdout} stderr=${stderr}`);
+  }
+  assert.equal(existsSync(pidFile), true, '临时 PID 文件应写入临时目录而不是真实 data');
+  return instance;
+}
+
+async function main() {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'v2rayn-server-smoke-'));
+  const excluded = [8787, 10810];
+  const geositeFile = join(tempRoot, 'empty-geosite.dat');
+  writeFileSync(geositeFile, '');
+
+  // 保证三个端口互不相同且避开 8787/10810
+  const safePorts = [await getFreePort(excluded), 0, 0];
+  safePorts[1] = await getFreePort([...excluded, safePorts[0]]);
+  safePorts[2] = await getFreePort([...excluded, safePorts[0], safePorts[1]]);
+  const cdpPortReserve = await getFreePort([...excluded, ...safePorts]);
+  const browserPorts = [safePorts[0], safePorts[1], safePorts[2], cdpPortReserve];
+
+  let safe = null;
+  const nonSafeInstances = [];
+  try {
+    safe = await startPanel({
+      tempRoot,
+      label: 'safe',
+      safeMode: true,
+      ports: safePorts,
+      geositeFile,
+      initialProxy: { enabled: true, server: UPSTREAM, override: '<local>', autoConfig: '' },
+    });
+    const base = safe.base;
+    console.log(`  ✓ 隔离面板已启动(safe mode): http=${safe.httpPort} relay=${safe.relayPort} db=${safe.dbFile}`);
 
     // --- /api/route：保护域名与普通域名 ---
     {
@@ -301,7 +414,7 @@ async function main() {
       console.log('  ✓ /api/settings 返回 settings.routing.failClosedDomains；/api/overview 返回顶层 routing.failClosedDomains');
     }
 
-    // --- 静态页面资源 ---
+    // --- 静态页面资源与首页按钮移除 ---
     {
       const html = await fetch(`${base}/settings.html`);
       assert.equal(html.status, 200);
@@ -313,28 +426,53 @@ async function main() {
       const jsText = await js.text();
       assert.match(jsText, /\/api\/settings/, 'settings.js 应通过 /api/settings 保存');
       assert.match(jsText, /failClosedDomains/, 'settings.js 应提交 failClosedDomains');
-      console.log('  ✓ 设置页静态资源包含绝不直连域名输入框与 /api/settings 保存逻辑');
+
+      const homeHtml = await fetch(`${base}/`);
+      assert.equal(homeHtml.status, 200);
+      const homeText = await homeHtml.text();
+      for (const id of ['btn-relay', 'btn-capture', 'btn-restore']) {
+        assert.doesNotMatch(homeText, new RegExp(`id="${id}"`), `首页不应再包含 ${id} 按钮`);
+      }
+      assert.match(homeText, /data-role="relay"/, '首页应保留中转只读状态胶囊');
+      assert.match(homeText, /data-role="v2rayn"/, '首页应保留 V2RayN 只读状态胶囊');
+      assert.match(homeText, /data-role="proxy"/, '首页应保留系统代理只读状态胶囊');
+
+      const appJs = await fetch(`${base}/app.js`);
+      assert.equal(appJs.status, 200);
+      const appText = await appJs.text();
+      assert.doesNotMatch(appText, /\/api\/relay/, '首页脚本不应再调用 /api/relay');
+      assert.doesNotMatch(appText, /\/api\/proxy/, '首页脚本不应再调用 /api/proxy');
+      assert.doesNotMatch(appText, /接管系统代理|停止中继|启动中继/, '首页脚本不应再保留旧控制文案');
+      console.log('  ✓ 首页/设置页静态资源：旧控制按钮与接口调用已移除，只读状态胶囊保留');
     }
 
-    // --- 安全模式禁用系统代理写操作 ---
+    // --- 安全模式禁用所有系统代理操作，且不触碰注入的系统代理适配 ---
     {
-      const blocked = await getJson(`${base}/api/proxy`, {
+      for (const action of ['apply', 'capture', 'restore', 'disable']) {
+        const blocked = await getJson(`${base}/api/proxy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action }),
+        });
+        assert.equal(blocked.status, 403, `安全模式应拒绝 /api/proxy ${action}`);
+        assert.equal(blocked.data.ok, false);
+      }
+      const relayStart = await getJson(`${base}/api/relay`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'capture' }),
+        body: JSON.stringify({ action: 'start' }),
       });
-      assert.equal(blocked.status, 403, '安全模式应拒绝 /api/proxy 写操作');
-      assert.equal(blocked.data.ok, false);
-      console.log('  ✓ 安全模式：/api/proxy 系统代理操作返回 403（不会写真实注册表）');
+      assert.ok(relayStart.status >= 400 && relayStart.status < 500, '/api/relay 外部动作应不可用');
+      const safeState = readFakeState(safe.stateFile);
+      assert.equal(safeState.ops.length, 0, '安全模式启动/接口操作不应触碰系统代理适配');
+      assert.equal(safeState.proxy.server, UPSTREAM, '安全模式不应改写系统代理');
+      assert.equal(existsSync(safe.backupFile), false, '安全模式不应写代理备份文件');
+      assert.match(safe.getStdout(), /安全模式：跳过系统代理自动接管/, '安全模式启动应明确记录跳过自动接管');
+      console.log('  ✓ 安全模式：系统代理写操作/自动接管全部跳过，不写注册表与备份');
     }
 
-    // --- 设置页冒烟（真实无头 Edge） ---
-    await testSettingsPageWithBrowser(
-      base,
-      findEdge(),
-      tempRoot,
-      [httpPort, relayPort, deadPort, cdpPortReserve],
-    );
+    // --- 页面冒烟（真实无头 Edge） ---
+    await testPagesWithBrowser(base, findEdge(), tempRoot, browserPorts);
 
     // --- 直接 POST /api/settings：自定义保护列表 + 关闭全局 failOpen ---
     {
@@ -376,27 +514,194 @@ async function main() {
       console.log('  ✓ POST /api/settings：规范化并持久化，/api/route 立即反映保护与全局 fail-open');
     }
 
-    // --- 关闭临时面板并确认清理 PID ---
-    try {
-      await fetch(`${base}/api/shutdown`, { method: 'POST' });
-    } catch {
-      /* 已退出 */
-    }
-    await Promise.race([new Promise((resolve) => child.once('exit', resolve)), sleep(4000)]);
-    if (child.exitCode === null) child.kill();
-    assert.equal(existsSync(pidFile), false, '退出后应清理临时 PID 文件');
-    console.log('  ✓ 临时面板已关闭并清理 PID 文件');
+    // --- 关闭安全模式临时面板并确认清理 PID ---
+    await safe.stop();
+    assert.equal(existsSync(safe.pidFile), false, '退出后应清理临时 PID 文件');
+    safe = null;
+    console.log('  ✓ 安全模式临时面板已关闭并清理 PID 文件');
 
-    console.log('\n隔离面板 /api/route 与设置页冒烟通过 ✅');
-  } catch (err) {
-    if (stdout || stderr) {
-      console.error(`--- server stdout ---\n${stdout}\n--- server stderr ---\n${stderr}`);
+    // --- 非安全模式（注入假系统代理）：启动自动 ensure + 退出不还原 + 移除旧动作 ---
+    {
+      const ports = [await getFreePort([...excluded, ...browserPorts]), 0, 0];
+      ports[1] = await getFreePort([...excluded, ...browserPorts, ports[0]]);
+      ports[2] = await getFreePort([...excluded, ...browserPorts, ports[0], ports[1]]);
+
+      const original = {
+        enabled: true,
+        server: UPSTREAM,
+        override: '<local>;keep.example',
+        autoConfig: 'http://pac.test/proxy.pac',
+      };
+      const inst = await startPanel({
+        tempRoot,
+        label: 'nonsafe',
+        safeMode: false,
+        ports,
+        geositeFile,
+        initialProxy: original,
+      });
+      nonSafeInstances.push(inst);
+      console.log(`  ✓ 非安全模式隔离面板已启动: http=${inst.httpPort} relay=${inst.relayPort}`);
+
+      const relayTarget = `127.0.0.1:${inst.relayPort}`;
+      await waitFor(
+        () => {
+          const state = readFakeState(inst.stateFile);
+          return state.proxy.enabled && state.proxy.server === relayTarget;
+        },
+        6000,
+        '启动自动接管系统代理',
+      );
+      {
+        const state = readFakeState(inst.stateFile);
+        assert.equal(state.proxy.enabled, true, '启动后 ProxyEnable 应为 1');
+        assert.equal(state.proxy.server, relayTarget, '启动后 ProxyServer 应自动指向面板中转');
+        assert.equal(state.proxy.autoConfig, '', '启动接管应删除 AutoConfigURL');
+        assert.deepEqual(
+          JSON.parse(readFileSync(inst.backupFile, 'utf8')),
+          original,
+          '首次启动应保存接管前原值到磁盘备份',
+        );
+        const db = openStore(inst.dbFile);
+        try {
+          assert.deepEqual(
+            JSON.parse(db.meta.get('proxy.original')),
+            original,
+            '首次启动应保存接管前原值到 SQLite 标记',
+          );
+        } finally {
+          db.close();
+        }
+        const backupWrites = state.ops.filter((o) => o.op === 'backup-write');
+        assert.equal(backupWrites.length, 1, '首次启动应只写一次备份');
+        assert.ok(state.ops.some((o) => o.op === 'set' && o.name === 'ProxyServer' && o.value === relayTarget));
+        assert.ok(state.ops.some((o) => o.op === 'set' && o.name === 'ProxyEnable' && o.value === '1'));
+        assert.ok(state.ops.some((o) => o.op === 'notify'), '启动接管应通知 WinINet 刷新');
+        const ball = await getJson(`${inst.base}/api/ball`);
+        assert.equal(ball.data.relay.running, true, '中继应随面板启动并保持运行');
+        console.log('  ✓ 非安全模式启动：自动 ensure 系统代理=10810、保存原值备份、通知 WinINet、中继常开');
+      }
+
+      // /api/proxy 仅保留内部 apply；已移除动作 4xx
+      {
+        const applied = await getJson(`${inst.base}/api/proxy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'apply' }),
+        });
+        assert.equal(applied.status, 200, '/api/proxy apply 内部能力应保留');
+        assert.equal(applied.data.ok, true);
+        assert.equal(applied.data.applied, true);
+        assert.equal(readFakeState(inst.stateFile).proxy.server, relayTarget);
+
+        for (const action of ['capture', 'restore', 'disable']) {
+          const res = await getJson(`${inst.base}/api/proxy`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          assert.ok(res.status >= 400 && res.status < 500, `/api/proxy ${action} 应返回 4xx`);
+          assert.equal(res.data?.ok, false);
+        }
+        for (const action of ['start', 'stop']) {
+          const res = await getJson(`${inst.base}/api/relay`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action }),
+          });
+          assert.ok(res.status >= 400 && res.status < 500, `/api/relay ${action} 应返回 4xx`);
+        }
+        const afterRemoved = readFakeState(inst.stateFile);
+        assert.equal(afterRemoved.proxy.server, relayTarget, '已移除动作不应改写系统代理');
+        assert.deepEqual(
+          JSON.parse(readFileSync(inst.backupFile, 'utf8')),
+          original,
+          'apply/移除动作不应覆盖原值备份',
+        );
+        assert.equal(
+          afterRemoved.ops.filter((o) => o.op === 'backup-write').length,
+          1,
+          '已有备份再 apply 不应重写备份文件',
+        );
+        assert.equal((await getJson(`${inst.base}/api/ball`)).data.relay.running, true, '移除 /api/relay 动作后中继仍运行');
+        console.log('  ✓ /api/proxy 仅保留 apply；capture/restore/disable 与 /api/relay start/stop 返回 4xx');
+      }
+
+      // /api/shutdown 不还原系统代理、不清理备份/PID 标记
+      await inst.stop();
+      {
+        const state = readFakeState(inst.stateFile);
+        assert.equal(state.proxy.enabled, true, '面板退出后 ProxyEnable 应保持 1');
+        assert.equal(state.proxy.server, relayTarget, '面板退出后系统代理应保持指向 10810');
+        assert.ok(!state.ops.some((o) => o.op === 'del' && o.name === 'ProxyServer'), '退出不应删除/还原系统代理');
+        assert.equal(existsSync(inst.backupFile), true, '非卸载退出应保留磁盘备份');
+        const db = openStore(inst.dbFile);
+        try {
+          assert.deepEqual(JSON.parse(db.meta.get('proxy.original')), original, '非卸载退出应保留 SQLite 接管标记');
+        } finally {
+          db.close();
+        }
+        assert.equal(existsSync(inst.pidFile), false, '退出后仍应清理 PID 文件');
+        console.log('  ✓ /api/shutdown：不还原系统代理、不清理备份/接管标记，ProxyEnable=1 + 10810 保持');
+      }
+
+      // 再次启动：模拟 V2RayN 改回 10808；启动只 apply，不覆盖备份
+      {
+        const state = readFakeState(inst.stateFile);
+        state.proxy = { ...state.proxy, enabled: true, server: UPSTREAM, override: '<local>;v2rayn-rewrote', autoConfig: 'http://rewrite.pac' };
+        state.ops = [];
+        writeFileSync(inst.stateFile, JSON.stringify(state, null, 2), 'utf8');
+        const restarted = await startPanel({
+          tempRoot,
+          label: 'nonsafe',
+          safeMode: false,
+          ports,
+          geositeFile,
+          initialProxy: state.proxy,
+        });
+        nonSafeInstances.push(restarted);
+        await waitFor(
+          () => readFakeState(restarted.stateFile).proxy.server === relayTarget,
+          6000,
+          '重启后幂等 apply 系统代理',
+        );
+        const after = readFakeState(restarted.stateFile);
+        assert.equal(after.proxy.enabled, true);
+        assert.equal(after.proxy.server, relayTarget);
+        assert.equal(after.proxy.autoConfig, '', '再次启动 apply 应删除 PAC');
+        assert.equal(after.ops.filter((o) => o.op === 'backup-write').length, 0, '再次启动不应重写备份');
+        assert.deepEqual(
+          JSON.parse(readFileSync(restarted.backupFile, 'utf8')),
+          original,
+          '再次启动不应覆盖原值备份（即使系统代理已被改回 10808）',
+        );
+        console.log('  ✓ 再次启动（系统代理被改回 10808）：只 apply 到 10810，不覆盖原值备份');
+      }
     }
+
+    console.log('\n隔离面板 /api/route、设置页与常驻系统代理冒烟通过 ✅');
+  } catch (err) {
+    const outputs = [];
+    if (safe?.getStdout() || safe?.getStderr()) {
+      outputs.push(`--- safe stdout ---\n${safe.getStdout()}\n--- safe stderr ---\n${safe.getStderr()}`);
+    }
+    for (const inst of nonSafeInstances) {
+      if (inst.getStdout() || inst.getStderr()) {
+        outputs.push(`--- nonsafe stdout ---\n${inst.getStdout()}\n--- nonsafe stderr ---\n${inst.getStderr()}`);
+      }
+    }
+    if (outputs.length) console.error(outputs.join('\n'));
     throw err;
   } finally {
-    if (child.exitCode === null) {
-      child.kill();
+    if (safe && safe.child.exitCode === null) {
+      safe.child.kill();
       await sleep(200);
+    }
+    for (const inst of nonSafeInstances) {
+      if (inst.child.exitCode === null) {
+        inst.child.kill();
+        await sleep(200);
+      }
     }
     rmSync(tempRoot, { recursive: true, force: true });
   }

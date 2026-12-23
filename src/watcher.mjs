@@ -6,7 +6,8 @@
  *  - V2RayN 退出    → 系统代理仍指向面板：保护域名 fail-closed，普通域名按面板分流/fail-open
  *  - 面板被误杀     → 2 秒内重新拉起并重新接管系统代理
  *
- * 面板退出（/api/shutdown）时仍由面板还原接管前的系统代理。
+ * 非卸载退出（面板 /api/shutdown、看护退出/被停止）一律不还原系统代理；
+ * 只有卸载脚本（uninstall-autostart.cmd）才按备份恢复。
  * 由 install-autostart.cmd 注册成登录任务，平时无窗口运行。
  */
 import { spawn, execFile } from 'node:child_process';
@@ -89,9 +90,6 @@ async function startPanel() {
     detached: true,
     windowsHide: true,
     stdio: 'ignore',
-    // 看护在面板就绪后统一用幂等 apply 接管；关闭面板自带的 4 秒 capture，
-    // 避免它把已接管的 10810 当成“原值”覆盖掉接管前备份。
-    env: { ...process.env, TRAFFIC_AUTO_CAPTURE: '0' },
   });
   child.unref();
   for (let i = 0; i < 25; i += 1) {

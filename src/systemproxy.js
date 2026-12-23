@@ -4,9 +4,10 @@
  * 只做三件事：
  *  1. 把 ProxyServer 指向本面板的中转端口；
  *  2. 保证 ProxyEnable=1，并把本机地址加进 ProxyOverride，避免面板自身流量绕圈；
- *  3. 记下原始值，随时可以原样还原。
+ *  3. 记下原始值，卸载时可原样还原。
  *
- * V2RayN 自己的「系统代理」开关会覆盖这些值 —— 面板检测到会提示，不会反复争抢。
+ * 面板/看护/守卫启动后幂等 ensure：首次保存原值备份，之后只 apply 不覆盖备份。
+ * 只有卸载流程会调用还原（restore）；面板正常退出不还原系统代理。
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -60,8 +61,8 @@ async function notifyWinINet() {
   }
 }
 
-/** 读取当前系统代理状态 */
-export async function readSystemProxy() {
+/** 读取当前系统代理状态（真实实现） */
+async function realReadSystemProxy() {
   const [enabled, server, override, autoConfig] = await Promise.all([
     regQuery('ProxyEnable'),
     regQuery('ProxyServer'),
@@ -81,7 +82,7 @@ const LOOPBACK_OVERRIDE = ['<local>', 'localhost', '127.*', '::1', '10.*', '172.
 /** 备份同时落盘一份，面板没跑着也能用脚本还原 */
 export const PROXY_BACKUP_FILE = join(config.root, 'data', 'proxy-original.json');
 
-function writeBackupFile(value) {
+function realWriteBackupFile(value) {
   try {
     writeFileSync(PROXY_BACKUP_FILE, JSON.stringify(value, null, 2), 'utf8');
   } catch {
@@ -89,13 +90,42 @@ function writeBackupFile(value) {
   }
 }
 
-export function readBackupFile() {
+function realReadBackupFile() {
   try {
     if (!existsSync(PROXY_BACKUP_FILE)) return null;
     return JSON.parse(readFileSync(PROXY_BACKUP_FILE, 'utf8'));
   } catch {
     return null;
   }
+}
+
+const REAL_IO = {
+  readSystemProxy: realReadSystemProxy,
+  regSet,
+  regDelete,
+  notify: notifyWinINet,
+  readBackupFile: realReadBackupFile,
+  writeBackupFile: realWriteBackupFile,
+};
+
+let activeIO = null;
+
+/**
+ * 仅供离线测试/启动路径注入假系统代理适配（假注册表、假通知、假备份文件）。
+ * 传 null 恢复真实实现；生产代码不调用。
+ */
+export function setSystemProxyIO(io) {
+  activeIO = io ? { ...REAL_IO, ...io } : null;
+}
+
+function ioFor(override) {
+  const base = activeIO ?? REAL_IO;
+  return override ? { ...base, ...override } : base;
+}
+
+/** 读取当前系统代理状态 */
+export async function readSystemProxy(io) {
+  return ioFor(io).readSystemProxy();
 }
 
 function mergeOverride(existing, extra = []) {
@@ -110,26 +140,32 @@ function mergeOverride(existing, extra = []) {
   return parts.join(';');
 }
 
+export function readBackupFile(io) {
+  return ioFor(io).readBackupFile();
+}
+
 /** 接管系统代理，原值存入 store.meta 并落盘备份 */
-export async function captureSystemProxy(store, relayPort, extraBypass = []) {
-  const before = await readSystemProxy();
+export async function captureSystemProxy(store, relayPort, extraBypass = [], io) {
+  const h = ioFor(io);
+  const before = await h.readSystemProxy();
   const saved = JSON.stringify(before);
   store.meta.set('proxy.original', saved);
-  writeBackupFile(before);
+  h.writeBackupFile(before);
 
-  await regSet('ProxyServer', 'REG_SZ', `127.0.0.1:${relayPort}`);
-  await regSet('ProxyEnable', 'REG_DWORD', 1);
-  await regSet('ProxyOverride', 'REG_SZ', mergeOverride(before.override, extraBypass));
-  if (before.autoConfig) await regDelete('AutoConfigURL');
-  await notifyWinINet();
-  return { before, after: await readSystemProxy() };
+  await h.regSet('ProxyServer', 'REG_SZ', `127.0.0.1:${relayPort}`);
+  await h.regSet('ProxyEnable', 'REG_DWORD', 1);
+  await h.regSet('ProxyOverride', 'REG_SZ', mergeOverride(before.override, extraBypass));
+  if (before.autoConfig) await h.regDelete('AutoConfigURL');
+  await h.notify();
+  return { before, after: await h.readSystemProxy() };
 }
 
 /**
  * 只重写系统代理的「跳过列表」，不动 ProxyServer / 备份。
  * 以接管前的原始 override 为基准重建，这样从列表里删掉域名也能生效。
  */
-export async function updateProxyOverride(store, extraBypass = []) {
+export async function updateProxyOverride(store, extraBypass = [], io) {
+  const h = ioFor(io);
   const saved = store.meta.get('proxy.original');
   let base = null;
   try {
@@ -137,10 +173,10 @@ export async function updateProxyOverride(store, extraBypass = []) {
   } catch {
     base = null;
   }
-  if (base === null) base = (await readSystemProxy()).override;
-  await regSet('ProxyOverride', 'REG_SZ', mergeOverride(base, extraBypass));
-  await notifyWinINet();
-  return await readSystemProxy();
+  if (base === null) base = (await h.readSystemProxy()).override;
+  await h.regSet('ProxyOverride', 'REG_SZ', mergeOverride(base, extraBypass));
+  await h.notify();
+  return await h.readSystemProxy();
 }
 
 /** 面板是否已接管系统代理（存在接管前备份） */
@@ -149,37 +185,62 @@ export function hasCapturedProxy(store) {
 }
 
 /**
- * 按接管前记录的值还原。
+ * 按接管前记录的值还原（仅卸载流程使用；面板正常退出不调用）。
  * 先删除接管标记，再写注册表并通知 WinINet：慢速通知期间守卫/重启的面板
  * 都不会再认为仍处于接管状态而把系统代理抢回 10810。
  * io 仅用于离线测试注入（默认走真实注册表与通知脚本）。
  */
 export async function restoreSystemProxy(store, io = {}) {
-  const setReg = io.regSet ?? regSet;
-  const notify = io.notify ?? notifyWinINet;
-  const readProxy = io.readSystemProxy ?? readSystemProxy;
-  const saved = store.meta.get('proxy.original') ?? (readBackupFile() ? JSON.stringify(readBackupFile()) : null);
+  const h = ioFor(io);
+  const backupFromFile = h.readBackupFile();
+  const saved = store.meta.get('proxy.original') ?? (backupFromFile ? JSON.stringify(backupFromFile) : null);
   if (!saved) return { restored: false, reason: '没有接管前的备份' };
   const before = JSON.parse(saved);
   store.meta.del('proxy.original');
-  await setReg('ProxyServer', 'REG_SZ', before.server || '');
-  await setReg('ProxyEnable', 'REG_DWORD', before.enabled ? 1 : 0);
-  if (before.override) await setReg('ProxyOverride', 'REG_SZ', before.override);
-  if (before.autoConfig) await setReg('AutoConfigURL', 'REG_SZ', before.autoConfig);
-  await notify();
-  return { restored: true, proxy: await readProxy() };
+  await h.regSet('ProxyServer', 'REG_SZ', before.server || '');
+  await h.regSet('ProxyEnable', 'REG_DWORD', before.enabled ? 1 : 0);
+  if (before.override) await h.regSet('ProxyOverride', 'REG_SZ', before.override);
+  if (before.autoConfig) await h.regSet('AutoConfigURL', 'REG_SZ', before.autoConfig);
+  await h.notify();
+  return { restored: true, proxy: await h.readSystemProxy() };
 }
 
 /**
- * 用已保存的原值重新接管（幂等）：
- * 已有备份时只改 ProxyServer/ProxyEnable/Override，不会覆盖备份。
- * onlyExisting=true 时（守卫重接管）若标记已消失则什么都不做，避免与手动还原竞态时重新捕获。
+ * 读取已有备份；SQLite 标记丢失/损坏但磁盘备份仍在时，用磁盘备份恢复标记，
+ * 避免启动 ensure 把当前已经指向 10810 的值当成“原值”覆盖备份。
  */
-export async function applyCapture(store, relayPort, extraBypass = [], { onlyExisting = false } = {}) {
+function loadExistingBackup(store, h) {
   const saved = store.meta.get('proxy.original');
+  if (saved) {
+    try {
+      JSON.parse(saved);
+      return saved;
+    } catch {
+      /* 标记损坏，尝试磁盘备份 */
+    }
+  }
+  const fileBackup = h.readBackupFile();
+  if (fileBackup && typeof fileBackup === 'object') {
+    const raw = JSON.stringify(fileBackup);
+    store.meta.set('proxy.original', raw);
+    return raw;
+  }
+  return saved;
+}
+
+/**
+ * 幂等 ensure / apply（启动、看护、守卫、桌面启动器共用）：
+ * - 没有备份时先捕获当前系统代理保存原值备份，再指向面板；
+ * - 已有备份（SQLite 标记或磁盘备份）时只重写 ProxyServer/ProxyEnable/Override，不会覆盖备份；
+ * - onlyExisting=true 时（守卫重接管）若标记已消失则什么都不做。
+ */
+export async function applyCapture(store, relayPort, extraBypass = [], { onlyExisting = false, ...io } = {}) {
+  const h = ioFor(io);
+  // 守卫重接管（onlyExisting）只认 SQLite 接管标记：标记被卸载还原清除后不再从磁盘备份复活
+  const saved = onlyExisting ? store.meta.get('proxy.original') : loadExistingBackup(store, h);
   if (!saved) {
     if (onlyExisting) return { applied: false, reason: '没有接管前的备份' };
-    return captureSystemProxy(store, relayPort, extraBypass);
+    return captureSystemProxy(store, relayPort, extraBypass, h);
   }
   let before = null;
   try {
@@ -189,21 +250,14 @@ export async function applyCapture(store, relayPort, extraBypass = [], { onlyExi
   }
   if (!before) {
     if (onlyExisting) return { applied: false, reason: '接管前的备份无效' };
-    return captureSystemProxy(store, relayPort, extraBypass);
+    return captureSystemProxy(store, relayPort, extraBypass, h);
   }
-  await regSet('ProxyServer', 'REG_SZ', `127.0.0.1:${relayPort}`);
-  await regSet('ProxyEnable', 'REG_DWORD', 1);
-  await regSet('ProxyOverride', 'REG_SZ', mergeOverride(before.override, extraBypass));
-  if (before.autoConfig) await regDelete('AutoConfigURL');
-  await notifyWinINet();
-  return { applied: true, proxy: await readSystemProxy() };
-}
-
-/** 关闭系统代理但保留备份：代理软件退出时让系统直连，面板端口仍在监听 */
-export async function disableSystemProxy() {
-  await regSet('ProxyEnable', 'REG_DWORD', 0);
-  await notifyWinINet();
-  return { disabled: true, proxy: await readSystemProxy() };
+  await h.regSet('ProxyServer', 'REG_SZ', `127.0.0.1:${relayPort}`);
+  await h.regSet('ProxyEnable', 'REG_DWORD', 1);
+  await h.regSet('ProxyOverride', 'REG_SZ', mergeOverride(before.override, extraBypass));
+  if (before.autoConfig) await h.regDelete('AutoConfigURL');
+  await h.notify();
+  return { applied: true, proxy: await h.readSystemProxy() };
 }
 
 /** 上游（V2RayN SOCKS 入站）是否可连 */

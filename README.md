@@ -46,7 +46,7 @@ V2RayN 本地入站 127.0.0.1:10808
 - **设置页**：`/settings.html` 管理悬浮球开关、月/日上限与分流/保护域名
 - **一屏布局**：1280×900、1366×768、1920×1080 下都不用滚动即可看完（窗口过小才回退成可滚动）
 - **托盘**：蓝底 ¥ 图标，左键开面板，右键看本月流量、开数据目录
-- **看护常驻**：看护进程拉起并守护面板；面板运行期间系统代理始终指向 `127.0.0.1:10810`，V2RayN 退出或未启动也不关成直连
+- **看护常驻 / 系统代理常驻**：看护进程拉起并守护面板；面板无论何种方式启动都会自动接管系统代理到 `127.0.0.1:10810`（首次保存原值备份），V2RayN 退出或未启动也不关成直连；只有卸载才还原
 - **统一入口**：10810 常驻，普通代理域名上游不可用时 fail-open 自动直连；保护域名 fail-closed 直接失败；国内域名直连保留
 - **零依赖**：运行时只用 Node 内置模块，前端原生 JS + Canvas，没有构建步骤
 
@@ -61,24 +61,27 @@ install-autostart.cmd   :: 注册登录自启（当前用户，不需要管理�
 start-watch.cmd         :: 立即生效，不用重启/注销
 ```
 
-之后：登录 Windows → 看护在后台拉起面板并接管系统代理（不需要先开 V2RayN）→ 打开 V2RayN 后普通代理流量走节点；Claude 等保护域名始终经过面板且永不直连。
+之后：登录 Windows → 看护在后台拉起面板并自动接管系统代理（不需要先开 V2RayN）→ 打开 V2RayN 后普通代理流量走节点；Claude 等保护域名始终经过面板且永不直连。
 面板地址：`http://127.0.0.1:8787`，通知区域会出现托盘图标。
 
 ### 方式二：手动
 
 ```bat
-start.cmd               :: 启动面板并打开浏览器；默认不接管系统代理
+start.cmd               :: 启动面板、自动接管系统代理并打开浏览器
 ```
 
-然后在面板上点 **「接管系统代理」**。
+不再需要手动「接管系统代理」；首页也没有「还原」或「启动/停止中转」按钮——中继随面板常开，系统代理在面板运行期间始终指向 `127.0.0.1:10810`，**只有卸载才还原**。
+
+> 直接停掉面板/看护（或关闭面板窗口、`/api/shutdown`、Ctrl+C）不会还原系统代理，因此浏览器会暂时连不上网；重新运行 `start-watch.cmd` 或 `start.cmd` 启动面板即可恢复。确实要回到 V2RayN 原代理，请运行 `uninstall-autostart.cmd`。
 
 ### 方式三：命令行
 
 ```powershell
 npm start                      # 或 node --disable-warning=ExperimentalWarning src/server.js
-$env:TRAFFIC_AUTO_CAPTURE=1    # 启动即接管系统代理
 $env:TRAFFIC_OPEN=1            # 启动后自动开浏览器
 ```
+
+非安全模式下直接 `node` 启动同样会自动接管系统代理；`TRAFFIC_SAFE_MODE=1` 会跳过所有注册表/系统代理写入（测试用）。
 
 ## 托盘图标
 
@@ -329,27 +332,60 @@ NO_PROXY / no_proxy                   = localhost,127.0.0.1,::1,*.local
 
 > 回退前会先探测 10808：只有确认 V2RayN 真的没开才走直连。V2RayN 在、只是节点慢时，面板会直接报错而不是切直连——否则「慢」会变成「卡死」。
 
-## 接管系统代理到底改了什么
+## 系统代理自动接管（仅卸载时还原）
 
 Windows 有一个全局系统代理设置，存在注册表
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyEnable` / `ProxyServer`。
 Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 
 * 平时是 **V2RayN** 在写这个值：`127.0.0.1:10808`。
-* **接管** = 把它改成 `127.0.0.1:10810`（本面板的中转端口），流量先到面板记账，再转给 V2RayN。
-  应用的配置一个都不用动。
-* **还原** = 把值写回接管前的原样（通常是 `10808`）。
+* 本面板的策略是：**软件安装期间系统代理始终指向面板 `127.0.0.1:10810`**，流量先到面板记账，再决定直连或转给 V2RayN。
 
-接管前原值会存进数据库并落到 `data/proxy-original.json`，面板不在时也能用 `restore-proxy.cmd` 还原。
-`restore-proxy.cmd` / `scripts/restore-proxy.ps1` 会先清除数据库里的接管标记（SQLite `meta['proxy.original']`）和 `data/proxy-original.json`，再写回注册表；
-因此即使面板没在运行（崩溃/被杀后手动还原，之后再启动面板），守卫也不会再把系统代理抢回 `10810`。
-如果看护仍在运行，手动还原后 V2RayN 启动/状态变化时看护会按设计再次接管；想彻底还原请先退出看护/托盘。
-只要面板已接管系统代理（手动接管与看护模式都生效），V2RayN 若把代理改回 `10808`，面板每 8 秒检测并幂等重新接管；
-未接管、用户主动还原（删除接管备份）、系统代理关闭或改成其他地址时不抢。
+### 启动自动接管
 
-看护模式下面板运行期间系统代理**始终由面板接管**：V2RayN 启动、退出或从未运行都指向 `127.0.0.1:10810`，
-不会调用 `disable` 关成直连。面板正常退出（如看护退出、关闭面板）时仍按备份还原系统代理。
-`POST /api/proxy` 的 `disable` 动作保留给手动/兼容使用（关闭系统代理但保留备份与 10810 端口），看护不再调用。
+面板无论通过 `start.cmd`、`start-watch.cmd`、登录自启、看护拉起还是直接 `node src/server.js` 启动，
+非安全模式都会自动执行一次幂等的「确保系统代理=10810」：
+
+* **首次启动**：读取当前系统代理（通常是 V2RayN 的 `127.0.0.1:10808` enabled），写入 SQLite 标记
+  `meta['proxy.original']` 和磁盘备份 `data/proxy-original.json`，再写 `ProxyServer=127.0.0.1:10810`、
+  `ProxyEnable=1`、合并 loopback 绕过列表并通知 WinINet。
+* **之后每次启动 / 看护检查**：只幂等 **apply**（重写 10810、`ProxyEnable=1`、合并绕过列表），不会覆盖已经保存的原值备份。
+* **守卫**：面板已接管（存在备份）后，V2RayN 若把系统代理改回 `127.0.0.1:10808`，面板每 8 秒检测并幂等重新 apply；
+  未接管（无备份，如卸载后）、系统代理关闭或改成其他地址时不抢。
+* **安全模式**：`TRAFFIC_SAFE_MODE=1` 跳过所有注册表/系统代理写入与自动接管（测试用）。
+* 不再需要额外的自动接管开关环境变量；面板启动自动接管是固定行为。
+
+### 不再有手动接管 / 还原
+
+* 首页已移除「接管系统代理」「还原」「启动/停止中转」按钮；只保留中转/V2RayN/系统代理只读状态胶囊。
+* 服务端移除了 `/api/proxy` 的 `capture` / `restore` / `disable` 外部动作和 `/api/relay` 的 `start` / `stop` 外部动作
+  （返回 4xx）；仅保留给看护/守卫/后续启动器使用的幂等 `POST /api/proxy {"action":"apply"}`。
+* 中继随面板启动并保持常开，不再提供启停入口。
+* 根目录的手动还原入口与 README 手动还原步骤已删除；脚本目录下的 `scripts/restore-proxy.ps1`
+  仅作为**卸载流程内部能力**保留（只由卸载脚本调用）。
+
+### 非卸载退出不还原（可能断网）
+
+* 面板 `/api/shutdown`、Ctrl+C / SIGINT、看护退出或被停止、托盘退出都不会还原系统代理：
+  `ProxyEnable=1` 与 `ProxyServer=127.0.0.1:10810` 保持不变。
+* 因此在没有卸载的情况下手动停掉看护/面板，浏览器和其他读取系统代理的应用会暂时上不了网
+  （系统代理指向已停止的 10810）；重新运行 `start-watch.cmd` 或 `start.cmd` 启动面板即可恢复。
+* 只有卸载才会解除常驻接管；需要保护时请保持看护运行。
+
+### 卸载才还原
+
+`uninstall-autostart.cmd` 会按顺序：
+
+1. 移除当前用户的登录自启项；
+2. 停止看护；
+3. 停止托盘；
+4. 停止面板（`POST /api/shutdown`，不会还原系统代理）；
+5. 调用内部脚本 `scripts/restore-proxy.ps1`：清除 SQLite 标记 `meta['proxy.original']`，按备份恢复注册表
+   `ProxyEnable` / `ProxyServer` / `ProxyOverride` / `AutoConfigURL`（当前备份通常是 `127.0.0.1:10808` enabled），
+   并删除 `data/proxy-original.json`。
+
+即使面板没有运行，内部还原脚本也能读取磁盘备份文件完成还原；如果磁盘备份文件缺失但 SQLite 标记仍在，
+会回退读取 SQLite 标记。没有备份时会安全退出（Nothing to restore）。
 
 ## 看护进程（始终接管系统代理）
 
@@ -361,13 +397,15 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 | V2RayN 启动/重启 | 再次幂等 `apply`，确保系统代理仍指向面板；不重复覆盖接管前备份 |
 | V2RayN 退出 | **不再关闭系统代理**，保持指向面板：保护域名由面板 fail-closed 返回失败，普通代理域名按 fail-open，国内域名照常直连 |
 | 面板被误杀 / 退出后重启 | 2 秒内重新拉起面板并重新接管系统代理（即使 V2RayN 仍关闭） |
-| 面板正常退出 | 保持现有行为：按 `proxy.original` 备份还原系统代理 |
+| 面板正常退出 | **不还原系统代理**，保持 `ProxyEnable=1` + `127.0.0.1:10810`（仅卸载时还原） |
+| 看护退出 / 被停止 | 不还原系统代理；系统代理保持指向面板，直到重启面板或卸载 |
 | 重复启动看护 | 检测到 `data/watcher.pid` 后直接退出 |
 
 > **与旧版本的区别**：旧版看护在 V2RayN 退出、或启动时 V2RayN 未运行的情况下会调用 `disable` 关闭系统代理
 > （`ProxyEnable=0`），浏览器随即全部直连，此时打开 `claude.ai` 或运行 Claude Code 可能暴露真实 IP。
 > 现在只要看护/面板在运行，系统代理就始终指向面板：V2RayN 不在时保护域名会直接失败，普通代理域名才 fail-open 直连。
-> 面板与看护完全退出后没有进程执行 fail-closed，系统代理按还原逻辑恢复；需要保护时请保持看护运行。
+> 面板与看护完全退出后没有进程执行 fail-closed，系统代理仍保留在 `127.0.0.1:10810`（所以手动停掉会暂时断网）；
+> 需要恢复上网请重新启动面板/看护，只有卸载才会把系统代理还原为 V2RayN 原值。
 
 `install-autostart.cmd` 在**当前用户的「启动」文件夹**放两个快捷方式（看护 + 托盘），
 登录时静默拉起，不写计划任务、不需要管理员。卸载用 `uninstall-autostart.cmd`。
@@ -405,10 +443,13 @@ V2RayN 没启动/没连节点，或入站端口不是 10808（改 `TRAFFIC_UPSTR
 这是预期行为：看护仍让系统代理指向面板，Claude 相关域名在保护列表里，上游不可用时 fail-closed 直接失败（不会直连暴露真实 IP）；
 普通代理域名按 fail-open 回退直连，国内域名照常直连。启动 V2RayN 并连上节点即可恢复。
 
-**Q：接管后上不了网？**
-双击 `restore-proxy.cmd`（会清除面板接管标记与备份，守卫不会抢回；看护仍在运行时请先退出看护/托盘）；再确认 V2RayN 本身通：
+**Q：停掉看护/面板后上不了网？**
+这是常驻接管的预期行为：非卸载退出（`/api/shutdown`、Ctrl+C、停止看护/托盘）不会还原系统代理，
+系统代理仍指向已经停止的 `127.0.0.1:10810`。重新运行 `start-watch.cmd` 或 `start.cmd` 启动面板即可恢复；
+如果确实要回到 V2RayN 原代理，请运行 `uninstall-autostart.cmd` 卸载（会恢复备份值，通常是 `127.0.0.1:10808` enabled）。
+可以先用
 `curl -x socks5h://127.0.0.1:10808 https://www.gstatic.com/generate_204`
-如果只是保护域名失败，请确认 V2RayN 已启动；若已手动 `POST /api/proxy {"action":"disable"}` 关闭系统代理，可重新在面板点「接管系统代理」。
+确认 V2RayN 本身可用；如果只是保护域名失败，请确认 V2RayN 已启动并连上节点。
 
 **Q：有连接但没数据？**
 浏览器里装了 SwitchyOmega 之类扩展且直连 10808 时不会经过面板；把扩展代理改成 10810 或关掉。
@@ -434,20 +475,19 @@ Get-Content data\watcher.log -Tail 20
 
 ```
 v2rayn-traffic/
-├─ start.cmd / start-watch.cmd      手动启动 / 启动看护+托盘
+├─ start.cmd / start-watch.cmd      手动启动（自动接管系统代理） / 启动看护+托盘
 ├─ install-autostart.cmd            注册登录自启
-├─ uninstall-autostart.cmd          移除自启并停止
-├─ restore-proxy.cmd                还原系统代理（不依赖进程）
+├─ uninstall-autostart.cmd          移除自启、停止后台进程并还原系统代理（唯一还原入口）
 ├─ panel.cmd                        Edge --app 独立窗口
 ├─ src/
 │  ├─ watcher.mjs                   看护：守护面板并始终让系统代理指向面板，托管托盘与悬浮球
-│  ├─ server.js                     HTTP 服务、API、SSE、自动接管与守卫
+│  ├─ server.js                     HTTP 服务、API、SSE、启动自动接管与守卫
 │  ├─ proxyguard.js                 系统代理重新接管守卫（每 8 秒）
 │  ├─ relay.js                      SOCKS5 / HTTP CONNECT / HTTP 计数中转
 │  ├─ store.js                      SQLite 存储与聚合
 │  ├─ settings.js                   悬浮球开关、月/日上限与超限判断
 │  ├─ ballcontrol.js                悬浮球进程的启动/停止/存活检测
-│  ├─ systemproxy.js                WinINET 代理接管/还原
+│  ├─ systemproxy.js                WinINET 代理幂等 ensure/apply 与内部还原
 │  └─ config.js                     端口、路径、保留期
 ├─ public/                          前端（原生 JS + Canvas，无构建）
 │  ├─ index.html / app.js / style.css       仪表盘
@@ -456,7 +496,8 @@ v2rayn-traffic/
 │  ├─ ball.ps1                      桌面悬浮球（可配置外观 / 边缘吸附）
 │  ├─ tray.ps1                      托盘图标与菜单
 │  ├─ *-hidden.vbs                  隐藏窗口启动器
-│  └─ restore-proxy.ps1 / notify-proxy.ps1 / install-startup.ps1
+│  ├─ uninstall-panel.ps1           卸载编排（移除自启→停看护/托盘/面板→内部还原）
+│  └─ restore-proxy.ps1 / clear-proxy-marker.mjs / notify-proxy.ps1 / install-startup.ps1
 ├─ themes/                          悬浮球外观示例（导入设置页即可用）
 ├─ test/                            中转自检、演示数据、CDP 布局/截图工具
 └─ data/                            运行时生成，不入库
@@ -468,8 +509,9 @@ v2rayn-traffic/
 npm run selftest    # 中转自检：SOCKS5 / HTTP CONNECT / HTTP 三条路径 + 字节计数 + fail-closed
 node test/proxy-guard.mjs       # 系统代理重接管守卫（离线 fake）
 node test/watcher-control.mjs   # 看护系统代理策略与 apply 失败重试（离线 fake）
-node test/restore-proxy-marker.mjs  # 手动还原清除接管标记（临时目录，不碰真实注册表）
-node test/server-smoke.mjs      # 隔离面板冒烟：/api/route 与设置页（临时 DB/端口）
+node test/system-proxy-ensure.mjs   # 启动/看护幂等 ensure：首次备份、apply 不覆盖备份（离线 fake）
+node test/restore-proxy-marker.mjs  # 卸载内部还原与卸载顺序（临时目录/假面板，不碰真实注册表）
+node test/server-smoke.mjs      # 隔离面板冒烟：/api/route、设置页、启动自动接管与退出不还原（假适配/临时 DB/端口）
 node test/seed-demo.mjs data/demo.db   # 造一批演示数据看界面
 ```
 
