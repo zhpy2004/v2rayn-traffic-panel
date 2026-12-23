@@ -47,6 +47,7 @@ V2RayN 本地入站 127.0.0.1:10808
 - **一屏布局**：1280×900、1366×768、1920×1080 下都不用滚动即可看完（窗口过小才回退成可滚动）
 - **托盘**：蓝底 ¥ 图标，左键开面板，右键看本月流量、开数据目录
 - **看护常驻 / 系统代理常驻**：看护进程拉起并守护面板；面板无论何种方式启动都会自动接管系统代理到 `127.0.0.1:10810`（首次保存原值备份），V2RayN 退出或未启动也不关成直连；只有卸载才还原
+- **桌面启动方式**：安装脚本创建桌面快捷方式「启动流量面板」，双击后隐藏、幂等地确保看护/托盘/面板都在运行，等待就绪后确保系统代理并打开面板页面（无控制台闪窗，重复双击安全）
 - **统一入口**：10810 常驻，普通代理域名上游不可用时 fail-open 自动直连；保护域名 fail-closed 直接失败；国内域名直连保留
 - **零依赖**：运行时只用 Node 内置模块，前端原生 JS + Canvas，没有构建步骤
 
@@ -57,12 +58,12 @@ V2RayN 本地入站 127.0.0.1:10808
 ### 方式一：全自动（推荐）
 
 ```bat
-install-autostart.cmd   :: 注册登录自启（当前用户，不需要管理员）
+install-autostart.cmd   :: 注册登录自启并创建桌面快捷方式「启动流量面板」（当前用户，不需要管理员）
 start-watch.cmd         :: 立即生效，不用重启/注销
 ```
 
 之后：登录 Windows → 看护在后台拉起面板并自动接管系统代理（不需要先开 V2RayN）→ 打开 V2RayN 后普通代理流量走节点；Claude 等保护域名始终经过面板且永不直连。
-面板地址：`http://127.0.0.1:8787`，通知区域会出现托盘图标。
+面板地址：`http://127.0.0.1:8787`，通知区域会出现托盘图标；桌面上会有「启动流量面板」快捷方式，随时双击即可重启整套后台并打开面板。
 
 ### 方式二：手动
 
@@ -72,7 +73,7 @@ start.cmd               :: 启动面板、自动接管系统代理并打开浏�
 
 不再需要手动「接管系统代理」；首页也没有「还原」或「启动/停止中转」按钮——中继随面板常开，系统代理在面板运行期间始终指向 `127.0.0.1:10810`，**只有卸载才还原**。
 
-> 直接停掉面板/看护（或关闭面板窗口、`/api/shutdown`、Ctrl+C）不会还原系统代理，因此浏览器会暂时连不上网；重新运行 `start-watch.cmd` 或 `start.cmd` 启动面板即可恢复。确实要回到 V2RayN 原代理，请运行 `uninstall-autostart.cmd`。
+> 直接停掉面板/看护（或关闭面板窗口、`/api/shutdown`、Ctrl+C）不会还原系统代理，因此浏览器会暂时连不上网；双击桌面上的「启动流量面板」快捷方式（或重新运行 `start-watch.cmd` / `start.cmd`）即可恢复。确实要回到 V2RayN 原代理，请运行 `uninstall-autostart.cmd`。
 
 ### 方式三：命令行
 
@@ -91,7 +92,7 @@ $env:TRAFFIC_OPEN=1            # 启动后自动开浏览器
 | 右键 → 打开面板（浏览器） | 默认浏览器打开 |
 | 右键 → 状态行 | 本月 / 今日流量 + 连接次数，5 秒刷新 |
 | 右键 → 打开数据目录 | 打开 `data/` |
-| 右键 → 退出托盘 | 只关图标，统计不受影响，下次登录再出现 |
+| 右键 → 退出托盘 | 只关图标，统计不受影响，下次登录或双击桌面「启动流量面板」再出现 |
 
 蓝色 = 监控中，灰色 = 面板未运行。
 
@@ -376,7 +377,7 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 
 `uninstall-autostart.cmd` 会按顺序：
 
-1. 移除当前用户的登录自启项；
+1. 移除当前用户的登录自启项和桌面快捷方式「启动流量面板」；
 2. 停止看护；
 3. 停止托盘；
 4. 停止面板（`POST /api/shutdown`，不会还原系统代理）；
@@ -405,10 +406,36 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 > （`ProxyEnable=0`），浏览器随即全部直连，此时打开 `claude.ai` 或运行 Claude Code 可能暴露真实 IP。
 > 现在只要看护/面板在运行，系统代理就始终指向面板：V2RayN 不在时保护域名会直接失败，普通代理域名才 fail-open 直连。
 > 面板与看护完全退出后没有进程执行 fail-closed，系统代理仍保留在 `127.0.0.1:10810`（所以手动停掉会暂时断网）；
-> 需要恢复上网请重新启动面板/看护，只有卸载才会把系统代理还原为 V2RayN 原值。
+> 需要恢复上网请双击桌面「启动流量面板」快捷方式或重新启动面板/看护，只有卸载才会把系统代理还原为 V2RayN 原值。
 
 `install-autostart.cmd` 在**当前用户的「启动」文件夹**放两个快捷方式（看护 + 托盘），
-登录时静默拉起，不写计划任务、不需要管理员。卸载用 `uninstall-autostart.cmd`。
+并在**当前用户桌面**创建快捷方式「启动流量面板」（`启动流量面板.lnk`），登录时静默拉起，
+不写计划任务、不需要管理员。卸载用 `uninstall-autostart.cmd`（同时删除这些快捷方式）。
+
+## 桌面启动方式（启动流量面板）
+
+`install-autostart.cmd` / `scripts/install-startup.ps1` 会在当前用户桌面创建
+**「启动流量面板」**（`启动流量面板.lnk`）快捷方式，指向隐藏启动包装 `scripts/launcher-hidden.vbs`，
+不经过 `cmd.exe`，双击不会闪黑色控制台窗口；`uninstall-autostart.cmd` 会删除它。
+
+双击后的行为是幂等、可重复的（看护/托盘/面板退出或被杀后都可以用它一键恢复）：
+
+1. 清除 `data/tray.off`（手动「退出托盘」标记）；
+2. 看护未运行时以隐藏方式启动看护（沿用单实例保护，已在运行不会重复启动）；
+3. 托盘未运行时以隐藏方式启动托盘（同样不会重复启动）；
+4. 轮询 `http://127.0.0.1:8787/api/health` 等待面板就绪（默认超时 30 秒；
+   超时会记录日志并弹出提示，不打开空白页面）；
+5. 就绪后调用幂等的 `POST /api/proxy {"action":"apply"}`，确保系统代理指向 `127.0.0.1:10810`；
+6. 打开面板页面：优先 Edge `--app` 独立窗口（沿用专用 `panel-profile`），Edge 不存在或启动失败时回退默认浏览器。
+
+说明：
+
+- **重复双击安全**：看护/托盘/面板都已有单实例/幂等逻辑，启动器只补缺的进程；面板已在运行时也会确保系统代理并打开页面。
+- **退出托盘后恢复**：托盘被手动退出会写 `data/tray.off`，双击桌面快捷方式会清除该标记并重新拉起托盘。
+- **日志**：启动器日志在 `data/launcher.log`；超时提示里会引导查看 `data/watcher.log`。
+- **脚本测试参数**：`install-startup.ps1` 支持 `-StartupDir` / `-DesktopDir`，`uninstall-startup.ps1` 支持
+  `-StartupDir` / `-DesktopDir`，`uninstall-panel.ps1` 支持 `-DesktopDir`，离线测试只写临时目录，不碰真实桌面/启动文件夹。
+- 真实桌面快捷方式创建与双击验收属于人工验收项，自动化测试只用临时目录与隔离面板验证。
 
 ## 数据与隐私
 
@@ -445,7 +472,9 @@ V2RayN 没启动/没连节点，或入站端口不是 10808（改 `TRAFFIC_UPSTR
 
 **Q：停掉看护/面板后上不了网？**
 这是常驻接管的预期行为：非卸载退出（`/api/shutdown`、Ctrl+C、停止看护/托盘）不会还原系统代理，
-系统代理仍指向已经停止的 `127.0.0.1:10810`。重新运行 `start-watch.cmd` 或 `start.cmd` 启动面板即可恢复；
+系统代理仍指向已经停止的 `127.0.0.1:10810`。最方便的是双击桌面上的 **「启动流量面板」** 快捷方式：
+它会清除退出标记、隐藏拉起看护/托盘、等待面板就绪、重新确保系统代理并打开面板页面；
+也可以重新运行 `start-watch.cmd` 或 `start.cmd` 启动面板恢复。
 如果确实要回到 V2RayN 原代理，请运行 `uninstall-autostart.cmd` 卸载（会恢复备份值，通常是 `127.0.0.1:10808` enabled）。
 可以先用
 `curl -x socks5h://127.0.0.1:10808 https://www.gstatic.com/generate_204`
@@ -455,8 +484,8 @@ V2RayN 没启动/没连节点，或入站端口不是 10808（改 `TRAFFIC_UPSTR
 浏览器里装了 SwitchyOmega 之类扩展且直连 10808 时不会经过面板；把扩展代理改成 10810 或关掉。
 
 **Q：托盘图标不见了 / 看护和面板一起消失了？**
-多半是被上一级进程（终端、脚本宿主、会话）连带回收了。双击 `start-watch.cmd` 重新拉起即可，
-它通过 `explorer.exe` 启动，会脱离当前终端/会话的进程树。检查是否在跑：
+多半是被上一级进程（终端、脚本宿主、会话）连带回收了。优先双击桌面「启动流量面板」快捷方式一键恢复全套后台并打开页面；
+也可以双击 `start-watch.cmd` 重新拉起，它通过 `explorer.exe` 启动，会脱离当前终端/会话的进程树。检查是否在跑：
 
 ```powershell
 Get-Content data\watcher.pid, data\tray.pid
@@ -465,19 +494,19 @@ Get-Content data\watcher.log -Tail 20
 ```
 
 看护每 30 秒会检查一次托盘，托盘被误杀会自动补起来；只有你主动「退出托盘」时
-才会写 `data/tray.off`，看护见到这个标记就不再拉起（删掉该文件或重新登录可恢复）。
+才会写 `data/tray.off`，看护见到这个标记就不再拉起（双击桌面「启动流量面板」清除该标记并拉起托盘，或重新登录可恢复）。
 
 **Q：重启电脑后没有自动启动？**
 `install-autostart.cmd` 注册的是当前用户的「启动」文件夹快捷方式，必须**重新登录/重启一次**才会生效。
-没重启前可以手动运行 `start-watch.cmd`。手动「退出托盘」也会让托盘在本次登录内不再自动出现。
+没重启前可以手动运行 `start-watch.cmd` 或双击桌面「启动流量面板」。手动「退出托盘」也会让托盘在本次登录内不再自动出现，直到再次双击桌面快捷方式或重新登录。
 
 ## 目录结构
 
 ```
 v2rayn-traffic/
 ├─ start.cmd / start-watch.cmd      手动启动（自动接管系统代理） / 启动看护+托盘
-├─ install-autostart.cmd            注册登录自启
-├─ uninstall-autostart.cmd          移除自启、停止后台进程并还原系统代理（唯一还原入口）
+├─ install-autostart.cmd            注册登录自启并创建桌面「启动流量面板」快捷方式
+├─ uninstall-autostart.cmd          移除自启/桌面快捷方式、停止后台进程并还原系统代理（唯一还原入口）
 ├─ panel.cmd                        Edge --app 独立窗口
 ├─ src/
 │  ├─ watcher.mjs                   看护：守护面板并始终让系统代理指向面板，托管托盘与悬浮球
@@ -495,9 +524,11 @@ v2rayn-traffic/
 ├─ scripts/
 │  ├─ ball.ps1                      桌面悬浮球（可配置外观 / 边缘吸附）
 │  ├─ tray.ps1                      托盘图标与菜单
-│  ├─ *-hidden.vbs                  隐藏窗口启动器
-│  ├─ uninstall-panel.ps1           卸载编排（移除自启→停看护/托盘/面板→内部还原）
-│  └─ restore-proxy.ps1 / clear-proxy-marker.mjs / notify-proxy.ps1 / install-startup.ps1
+│  ├─ *-hidden.vbs                  隐藏窗口启动器（含 launcher-hidden.vbs）
+│  ├─ launcher.ps1                  桌面「启动流量面板」幂等启动器（清 tray.off→拉起看护/托盘→等就绪→apply→开页面）
+│  ├─ install-startup.ps1 / uninstall-startup.ps1  创建/删除登录自启与桌面快捷方式（支持临时目录参数）
+│  ├─ uninstall-panel.ps1           卸载编排（移除自启/桌面快捷方式→停看护/托盘/面板→内部还原）
+│  └─ restore-proxy.ps1 / clear-proxy-marker.mjs / notify-proxy.ps1
 ├─ themes/                          悬浮球外观示例（导入设置页即可用）
 ├─ test/                            中转自检、演示数据、CDP 布局/截图工具
 └─ data/                            运行时生成，不入库
@@ -510,7 +541,8 @@ npm run selftest    # 中转自检：SOCKS5 / HTTP CONNECT / HTTP 三条路径 +
 node test/proxy-guard.mjs       # 系统代理重接管守卫（离线 fake）
 node test/watcher-control.mjs   # 看护系统代理策略与 apply 失败重试（离线 fake）
 node test/system-proxy-ensure.mjs   # 启动/看护幂等 ensure：首次备份、apply 不覆盖备份（离线 fake）
-node test/restore-proxy-marker.mjs  # 卸载内部还原与卸载顺序（临时目录/假面板，不碰真实注册表）
+node test/restore-proxy-marker.mjs  # 卸载内部还原与卸载顺序（临时目录/假面板，不碰真实注册表/真实桌面）
+node test/desktop-launcher.mjs  # 桌面启动器与快捷方式：清 tray.off、隐藏拉起、等就绪、apply、Edge/浏览器回退、临时目录快捷方式（不碰真实桌面/进程）
 node test/server-smoke.mjs      # 隔离面板冒烟：/api/route、设置页、启动自动接管与退出不还原（假适配/临时 DB/端口）
 node test/seed-demo.mjs data/demo.db   # 造一批演示数据看界面
 ```

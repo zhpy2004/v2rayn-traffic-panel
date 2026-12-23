@@ -4,8 +4,8 @@
  *    读取备份目标值、清除 SQLite 接管标记 meta['proxy.original']、删除磁盘备份文件；
  *    跳过真实注册表（-SkipRegistry）时输出将要恢复的 ProxyServer/ProxyEnable 供断言。
  *  - 支持仅存在于 SQLite 的备份回退，以及没有备份时安全退出。
- *  - 卸载编排 scripts/uninstall-panel.ps1 使用临时 Root/StartupDir + 假面板端口，验证顺序：
- *    移除启动项 →（跳过真实进程停止）→ 停止面板 → 调用内部还原。
+ *  - 卸载编排 scripts/uninstall-panel.ps1 使用临时 Root/StartupDir/DesktopDir + 假面板端口，验证顺序：
+ *    移除启动项与桌面快捷方式 →（跳过真实进程停止）→ 停止面板 → 调用内部还原。
  *  - 根目录 restore-proxy.cmd 已移除。
  */
 import assert from 'node:assert/strict';
@@ -171,15 +171,27 @@ async function main() {
       env.store.close();
       const startupDir = join(env.root, 'Startup');
       mkdirSync(startupDir, { recursive: true });
+      const desktopDir = join(env.root, 'Desktop');
+      mkdirSync(desktopDir, { recursive: true });
       const startupFiles = ['V2RayN-Traffic-Watcher.lnk', 'V2RayN-Traffic-Tray.lnk', 'v2rayn-traffic-panel.vbs'];
       for (const name of startupFiles) writeFileSync(join(startupDir, name), 'shortcut', 'utf8');
       const keepFile = join(startupDir, 'unrelated.txt');
       writeFileSync(keepFile, 'keep', 'utf8');
+      const desktopShortcut = join(desktopDir, '启动流量面板.lnk');
+      writeFileSync(desktopShortcut, 'shortcut', 'utf8');
+      const keepDesktop = join(desktopDir, 'unrelated.txt');
+      writeFileSync(keepDesktop, 'keep', 'utf8');
 
       let startupRemovedAtShutdown = null;
+      let desktopRemovedAtShutdown = null;
       const panel = await startFakePanel(() => {
         startupRemovedAtShutdown = startupFiles.every((name) => !existsSync(join(startupDir, name)));
-        return { startupRemoved: startupRemovedAtShutdown, backupExists: existsSync(env.backupFile) };
+        desktopRemovedAtShutdown = !existsSync(desktopShortcut);
+        return {
+          startupRemoved: startupRemovedAtShutdown,
+          desktopRemoved: desktopRemovedAtShutdown,
+          backupExists: existsSync(env.backupFile),
+        };
       });
       let res;
       try {
@@ -195,6 +207,8 @@ async function main() {
             env.root,
             '-StartupDir',
             startupDir,
+            '-DesktopDir',
+            desktopDir,
             '-PanelUrl',
             panel.url,
             '-SkipRegistry',
@@ -210,12 +224,19 @@ async function main() {
         assert.equal(existsSync(join(startupDir, name)), false, `卸载应移除启动项 ${name}`);
       }
       assert.equal(existsSync(keepFile), true, '卸载不应删除启动文件夹中的无关文件');
+      assert.equal(existsSync(desktopShortcut), false, '卸载应移除桌面快捷方式 启动流量面板.lnk');
+      assert.equal(existsSync(keepDesktop), true, '卸载不应删除桌面目录中的无关文件');
       const shutdown = panel.received.find((r) => r.method === 'POST' && r.url === '/api/shutdown');
       assert.ok(shutdown, '卸载应调用面板 POST /api/shutdown');
       assert.equal(
         shutdown.onShutdownResult.startupRemoved,
         true,
         '调用 /api/shutdown 时登录启动项应已移除（顺序：先移除启动项，再停面板）',
+      );
+      assert.equal(
+        shutdown.onShutdownResult.desktopRemoved,
+        true,
+        '调用 /api/shutdown 时桌面快捷方式应已移除（顺序：先移除快捷方式，再停面板）',
       );
       assert.equal(
         shutdown.onShutdownResult.backupExists,
