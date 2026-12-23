@@ -34,7 +34,7 @@ const relay = new TrafficRelay({
   decideRoute: (host) => router.decide(host),
   failOpen: (host) => router.canFailOpen(host),
   failOpenReason: (host) => router.failOpenDecision(host).reason,
-  directFallback: (host) => router.allowsDirectFallback(host),
+  directFallback: () => router.allowsDirectFallback(),
   probeUpstream: () => probeUpstream({ timeout: 500 }),
 });
 
@@ -85,23 +85,16 @@ async function resolveGeositePath(settings) {
   if (settings.routing?.geositePath) candidates.push(settings.routing.geositePath);
   if (process.env.GEOSITE_PATH) candidates.push(process.env.GEOSITE_PATH);
   candidates.push(join(config.root, 'data', 'geosite.dat'));
+  if (!config.safeMode) {
+    const exe = await findV2RayNExe();
+    if (exe) candidates.push(join(dirname(exe), 'bin', 'geosite.dat'));
+  }
 
   for (const file of candidates) {
     try {
       if (file && statSync(file).isFile()) return file;
     } catch {
       /* 继续找下一个 */
-    }
-  }
-  if (!config.safeMode) {
-    const exe = await findV2RayNExe();
-    if (exe) {
-      try {
-        const file = join(dirname(exe), 'bin', 'geosite.dat');
-        if (statSync(file).isFile()) return file;
-      } catch {
-        /* V2RayN 目录下没有 geosite.dat */
-      }
     }
   }
   return '';
@@ -352,7 +345,7 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
         failClosed: router.isFailClosed(host),
         failOpenAllowed: router.canFailOpen(host),
         emergencyDirect: router.isEmergencyDirect(),
-        directFallbackAllowed: router.allowsDirectFallback(host),
+        directFallbackAllowed: router.allowsDirectFallback(),
         routing: { ...router.status(), geositePath: geositeResolved },
       });
     }
@@ -364,13 +357,15 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
     if (pathname === '/api/settings' && req.method === 'POST') {
       const body = await readBody(req);
       try {
+        const previousRaw = store.meta.get('settings');
+        const previous = readSettings(store);
         const settings = writeSettings(store, body);
         // 立即生效，不必等看护进程下一轮检查
         if (!config.safeMode) {
           if (settings.ballEnabled) startBall();
           else stopBall();
         }
-        const routingStatus = await configureRouter(settings);
+        let routingStatus = await configureRouter(settings);
         // 分流开关或例外列表变了，就重写系统代理跳过列表（立即生效）
         if (
           !config.safeMode &&
@@ -379,13 +374,34 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
         ) {
           await serializeProxyOp(() => updateProxyOverride(store, effectiveBypass(settings))).catch(() => {});
         }
-        // 开启应急直连时幂等确保系统代理指向面板 10810（首次捕获原值，已有备份只 apply 不覆盖）
+        // 开启应急直连时幂等确保系统代理指向面板 10810（首次捕获原值，已有备份只 apply 不覆盖）。
+        // 失败时必须回滚设置并返回错误，不能返回 ok=true 让 UI/托盘误以为已开启。
         if (!config.safeMode && body.emergencyDirect === true) {
           try {
             await ensureCurrentProxy();
             broadcast('status', { proxy: 'captured' });
           } catch (err) {
+            if (previousRaw === null) store.meta.del('settings');
+            else store.meta.set('settings', previousRaw);
+            const rolledBack = readSettings(store);
+            if (previous.ballEnabled !== settings.ballEnabled) {
+              if (rolledBack.ballEnabled) startBall();
+              else stopBall();
+            }
+            try {
+              routingStatus = await configureRouter(rolledBack);
+            } catch {
+              /* 回滚路由失败不影响返回错误；原设置已恢复 */
+            }
+            if (
+              (body.bypassDomains !== undefined || body.routing !== undefined) &&
+              hasCapturedProxy(store)
+            ) {
+              await serializeProxyOp(() => updateProxyOverride(store, effectiveBypass(rolledBack))).catch(() => {});
+            }
+            broadcast('settings', rolledBack);
             console.error(`[proxy] 开启应急直连时确保系统代理失败：${err.message}`);
+            return json(res, { ok: false, error: `开启应急直连失败：${err.message}` }, 500);
           }
         }
         broadcast('settings', settings);
@@ -506,7 +522,7 @@ async function main() {
 
 /**
  * 接管状态下，V2RayN 可能又把系统代理改回 10808。
- * 守卫只在「当前值正好是 V2RayN 的入站地址」时重新接管：用户主动还原（备份被删）、
+ * 守卫只在「当前值正好是 V2RayN 的入站地址」时重新接管：卸载清除接管标记（备份被删）、
  * 关闭系统代理或改成别的代理时不抢；未接管时守卫不做任何系统代理读写。
  */
 let proxyGuard = null;
@@ -518,7 +534,7 @@ function startProxyGuard() {
     isCaptured: () => hasCapturedProxy(store),
     readProxy: readSystemProxy,
     // 幂等重新接管：保留已有的接管前备份，不被 V2RayN 写回的 10808 覆盖；
-    // 若标记已被清除（例如卸载还原），则不重新捕获。
+    // 若标记已被清除（例如卸载脚本还原并清理标记），则不重新捕获。
     recapture: () => ensureCurrentProxy({ onlyExisting: true }),
     log: (message) => console.log(message),
   });

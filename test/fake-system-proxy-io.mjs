@@ -8,6 +8,7 @@
  */
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { setSystemProxyIO } from '../src/systemproxy.js';
+import { createFakeSystemProxyIO } from './helpers.mjs';
 
 const stateFile = process.env.TRAFFIC_FAKE_PROXY_STATE;
 const backupFile = process.env.TRAFFIC_FAKE_PROXY_BACKUP_FILE;
@@ -24,40 +25,20 @@ function saveState(state) {
   writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8');
 }
 
-setSystemProxyIO({
-  readSystemProxy: async () => ({ ...loadState().proxy }),
-  regSet: async (name, _type, value) => {
-    const state = loadState();
-    state.ops.push({ op: 'set', name, value: String(value) });
-    if (name === 'ProxyServer') state.proxy.server = String(value);
-    else if (name === 'ProxyEnable') state.proxy.enabled = Number(value) === 1;
-    else if (name === 'ProxyOverride') state.proxy.override = String(value);
-    else if (name === 'AutoConfigURL') state.proxy.autoConfig = String(value);
-    saveState(state);
-  },
-  regDelete: async (name) => {
-    const state = loadState();
-    state.ops.push({ op: 'del', name });
-    if (name === 'AutoConfigURL') state.proxy.autoConfig = '';
-    saveState(state);
-  },
-  notify: async () => {
-    const state = loadState();
-    state.ops.push({ op: 'notify' });
-    saveState(state);
-  },
-  writeBackupFile: (value) => {
-    writeFileSync(backupFile, JSON.stringify(value, null, 2), 'utf8');
-    const state = loadState();
-    state.ops.push({ op: 'backup-write' });
-    saveState(state);
-  },
-  readBackupFile: () => {
-    try {
-      if (!existsSync(backupFile)) return null;
-      return JSON.parse(readFileSync(backupFile, 'utf8'));
-    } catch {
-      return null;
-    }
-  },
-});
+setSystemProxyIO(
+  createFakeSystemProxyIO({
+    loadState,
+    saveState,
+    writeBackupFile: (value) => {
+      writeFileSync(backupFile, JSON.stringify(value, null, 2), 'utf8');
+    },
+    readBackupFile: () => {
+      try {
+        if (!existsSync(backupFile)) return null;
+        return JSON.parse(readFileSync(backupFile, 'utf8'));
+      } catch {
+        return null;
+      }
+    },
+  }),
+);

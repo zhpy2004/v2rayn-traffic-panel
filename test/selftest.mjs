@@ -337,7 +337,7 @@ async function testRoutingSettings() {
     assert.equal(router.decide('direct.example'), 'direct', '直连域名保持不变');
     assert.equal(router.decide('google.test'), 'proxy', '普通模式 google 代理分类保持不变');
     assert.equal(router.decide('example.org'), 'proxy', '普通模式默认走代理');
-    assert.equal(router.allowsDirectFallback('direct.example'), true, '普通模式直连失败仍允许回退代理');
+    assert.equal(router.allowsDirectFallback(), true, '普通模式直连失败仍允许回退代理');
 
     // 应急直连优先级：保护域名 > emergencyDirect 其余全部直连 > 原有规则
     const emergencyBase = {
@@ -370,9 +370,9 @@ async function testRoutingSettings() {
     assert.equal(router.decide('www.cn-example.test'), 'direct', '应急模式下直连分类仍直连');
     assert.equal(router.decide('direct.example'), 'direct', '应急模式下直连域名仍直连');
     assert.equal(router.decide('example.org'), 'direct', '应急模式下默认代理域名也改直连');
-    assert.equal(router.allowsDirectFallback('cursor.sh'), false, '应急模式下直连失败不允许回退代理');
-    assert.equal(router.allowsDirectFallback('example.org'), false, '应急模式下所有非保护域名不允许回退代理');
-    assert.equal(router.allowsDirectFallback('claude.ai'), false, '应急模式下保护域名也不允许直连回退');
+    assert.equal(router.allowsDirectFallback(), false, '应急模式下直连失败不允许回退代理');
+    assert.equal(router.allowsDirectFallback(), false, '应急模式下所有非保护域名不允许回退代理');
+    assert.equal(router.allowsDirectFallback(), false, '应急模式下保护域名也不允许直连回退');
 
     // 应急模式下即使分流总开关关闭，非保护域名仍全部直连
     router.configure({
@@ -384,7 +384,7 @@ async function testRoutingSettings() {
     assert.equal(router.decide('claude.ai'), 'proxy', '应急模式 + routing.enabled=false 保护域名仍走代理');
     assert.equal(router.isFailClosed('claude.ai'), true);
     assert.equal(router.canFailOpen('claude.ai'), false);
-    assert.equal(router.allowsDirectFallback('example.org'), false);
+    assert.equal(router.allowsDirectFallback(), false);
 
     // 关闭应急后恢复原有优先级与直连失败回退代理策略
     router.configure({ ...emergencyBase, emergencyDirect: false });
@@ -395,7 +395,7 @@ async function testRoutingSettings() {
     assert.equal(router.decide('www.cn-example.test'), 'direct', '关闭应急后直连分类仍直连');
     assert.equal(router.decide('example.org'), 'proxy', '关闭应急后默认规则恢复代理');
     assert.equal(router.canFailOpen('cursor.sh'), true, '关闭应急后普通域名恢复 fail-open 策略');
-    assert.equal(router.allowsDirectFallback('direct.example'), true, '关闭应急后直连失败恢复允许回退代理');
+    assert.equal(router.allowsDirectFallback(), true, '关闭应急后直连失败恢复允许回退代理');
 
     // 全局 failOpen 关闭时同样作用于普通域名
     router.configure({
@@ -669,7 +669,7 @@ async function testEmergencyDirectRelay() {
     decideRoute: (host) => router.decide(host),
     failOpen: (host) => router.canFailOpen(host),
     failOpenReason: (host) => router.failOpenDecision(host).reason,
-    directFallback: (host) => router.allowsDirectFallback(host),
+    directFallback: () => router.allowsDirectFallback(),
     probeUpstream: async () => {
       probeCalls += 1;
       return true;
@@ -776,7 +776,7 @@ async function testEmergencyDirectRelay() {
 
     // 3. 应急模式下非保护域名直连失败：绝不回退 V2RayN，记录 route=direct 0 字节
     configure({ emergencyDirect: true, failClosedDomains: ['claude.ai'] });
-    assert.equal(router.allowsDirectFallback('127.0.0.1'), false, '应急模式下不允许直连失败回退代理');
+    assert.equal(router.allowsDirectFallback(), false, '应急模式下不允许直连失败回退代理');
     const noFallbackUpstreamBase = upstreamConnections;
     const noFallbackEchoBase = echoConnections;
     const noFallbackRecBase = records.length;
@@ -816,7 +816,7 @@ async function testEmergencyDirectRelay() {
       failClosedDomains: ['claude.ai'],
     });
     assert.equal(router.decide('127.0.0.1'), 'direct');
-    assert.equal(router.allowsDirectFallback('127.0.0.1'), true);
+    assert.equal(router.allowsDirectFallback(), true);
     const fallbackUpstreamBase = upstreamConnections;
     const fallbackEchoBase = echoConnections;
     const fallbackRecBase = records.length;

@@ -384,7 +384,8 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
   未接管（无备份，如卸载后）、系统代理关闭或改成其他地址时不抢。
 * **应急直连**：开启时同样走幂等 ensure/apply 路径确保系统代理指向 `127.0.0.1:10810`（已有备份只 apply、不覆盖卸载备份）；
   关闭应急直连只恢复正常分流，不还原/不关闭系统代理、不停中继。
-* **安全模式**：`TRAFFIC_SAFE_MODE=1` 跳过所有注册表/系统代理写入与自动接管（测试用）。
+* **安全模式**：`TRAFFIC_SAFE_MODE=1` 跳过所有注册表/系统代理写入与自动接管（测试用）；
+  `TRAFFIC_V2RAYN_DETECT=0` 可跳过已安装 V2RayN 的进程/安装目录/路由探测（离线测试隔离用）。
 * 不再需要额外的自动接管开关环境变量；面板启动自动接管是固定行为。
 
 ### 不再有手动接管 / 还原
@@ -413,7 +414,8 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 3. 停止托盘；
 4. 停止面板（`POST /api/shutdown`，不会还原系统代理）；
 5. 调用内部脚本 `scripts/restore-proxy.ps1`：清除 SQLite 标记 `meta['proxy.original']`，按备份恢复注册表
-   `ProxyEnable` / `ProxyServer` / `ProxyOverride` / `AutoConfigURL`（当前备份通常是 `127.0.0.1:10808` enabled），
+   `ProxyEnable` / `ProxyServer` / `ProxyOverride` / `AutoConfigURL`（当前备份通常是 `127.0.0.1:10808` enabled；
+   备份中为空/缺失的 `ProxyOverride` / `AutoConfigURL` 会删除对应注册表值，不留下面板的绕过列表），
    并删除 `data/proxy-original.json`。
 
 即使面板没有运行，内部还原脚本也能读取磁盘备份文件完成还原；如果磁盘备份文件缺失但 SQLite 标记仍在，
@@ -557,7 +559,7 @@ v2rayn-traffic/
 │  ├─ store.js                      SQLite 存储与聚合
 │  ├─ settings.js                   悬浮球开关、月/日上限与超限判断
 │  ├─ ballcontrol.js                悬浮球进程的启动/停止/存活检测
-│  ├─ systemproxy.js                WinINET 代理幂等 ensure/apply 与内部还原
+│  ├─ systemproxy.js                WinINET 代理幂等 ensure/apply（卸载还原由 restore-proxy.ps1 处理）
 │  └─ config.js                     端口、路径、保留期
 ├─ public/                          前端（原生 JS + Canvas，无构建）
 │  ├─ index.html / app.js / style.css       仪表盘（含应急直连开关/警示横幅）
@@ -567,11 +569,12 @@ v2rayn-traffic/
 │  ├─ tray.ps1                      托盘图标与菜单（含应急直连开关）
 │  ├─ *-hidden.vbs                  隐藏窗口启动器（含 launcher-hidden.vbs）
 │  ├─ launcher.ps1                  桌面「启动流量面板」幂等启动器（清 tray.off→拉起看护/托盘→等就绪→apply→开页面）
+│  ├─ ui-common.ps1                 启动器/托盘共享 UI 辅助（Edge 查找、专用 profile、--app 参数）
 │  ├─ install-startup.ps1 / uninstall-startup.ps1  创建/删除登录自启与桌面快捷方式（支持临时目录参数）
 │  ├─ uninstall-panel.ps1           卸载编排（移除自启/桌面快捷方式→停看护/托盘/面板→内部还原）
 │  └─ restore-proxy.ps1 / clear-proxy-marker.mjs / notify-proxy.ps1
 ├─ themes/                          悬浮球外观示例（导入设置页即可用）
-├─ test/                            中转自检、演示数据、CDP 布局/截图工具
+├─ test/                            中转自检、演示数据、CDP 布局/截图工具（helpers.mjs 共享离线测试辅助/假系统代理 IO）
 └─ data/                            运行时生成，不入库
 ```
 

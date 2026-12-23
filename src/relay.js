@@ -368,7 +368,7 @@ export class TrafficRelay extends EventEmitter {
       } catch (err) {
         if (route === 'direct') {
           // 应急直连：直连失败直接返回错误，不回退 V2RayN（避免卡在坏节点上）
-          if (!this.directFallback(hs.host)) {
+          if (!this.directFallback()) {
             record.route = 'direct';
             this.emit('debug', {
               message: `direct failed for ${hs.host}: ${err.message}; proxy fallback disabled (emergency direct)`,

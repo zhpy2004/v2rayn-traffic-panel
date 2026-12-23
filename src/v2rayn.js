@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { config } from './config.js';
 
 const run = promisify(execFile);
 
@@ -16,6 +17,7 @@ const CACHE_MS = 60_000;
 
 /** 找到 v2rayN.exe 的完整路径（缓存 60 秒） */
 export async function findV2RayNExe() {
+  if (!config.v2rayNDetect) return '';
   if (Date.now() - exeCache.at < CACHE_MS) return exeCache.value;
   try {
     const { stdout } = await run(

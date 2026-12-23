@@ -27,6 +27,8 @@ export const config = {
   pidFile: process.env.TRAFFIC_PID_FILE || join(root, 'data', 'panel.pid'),
   /** 离线安全模式：不启动悬浮球/托盘、不探测 V2RayN/注册表、禁用系统代理写操作 */
   safeMode: process.env.TRAFFIC_SAFE_MODE === '1',
+  /** 是否允许探测本机 V2RayN（进程/安装目录/路由）；离线测试可设 TRAFFIC_V2RAYN_DETECT=0 跳过 */
+  v2rayNDetect: process.env.TRAFFIC_V2RAYN_DETECT !== '0',
   /** 面板绑定地址：默认只监听本机 */
   bindHost: process.env.TRAFFIC_BIND || '127.0.0.1',
   /** 中转并发上限 */

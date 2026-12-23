@@ -1,8 +1,8 @@
 /**
  * 桌面启动器自检（离线，不写真实桌面/启动文件夹，不触碰真实注册表/真实面板/真实后台进程）：
  *  - scripts/launcher.ps1 + scripts/launcher-hidden.vbs：
- *    清除 data/tray.off；看护/托盘未运行时隐藏启动（已在运行/陈旧 PID 场景不重复拉起）；
- *    轮询 /api/health 等待就绪（超时可理解失败）；就绪后调用幂等 POST /api/proxy apply；
+ *    清除 data/tray.off；看护/托盘未运行时隐藏启动（已在运行/陈旧 PID/仅单组件退出场景不重复拉起）；
+ *    轮询 /api/health 等待就绪（含面板被杀后恢复、超时可理解失败）；就绪后调用幂等 POST /api/proxy apply；
  *    优先 Edge --app 独立窗口打开面板，缺失时回退默认浏览器；-NoOpen 仅记录打开计划供断言。
  *  - scripts/install-startup.ps1 / scripts/uninstall-startup.ps1：
  *    在临时 StartupDir/DesktopDir 下幂等创建/更新/删除登录自启项与桌面快捷方式
@@ -10,11 +10,12 @@
  */
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runAsync, sleep, waitFor } from './helpers.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const LAUNCHER_PS1 = join(ROOT, 'scripts', 'launcher.ps1');
@@ -23,40 +24,12 @@ const INSTALL_PS1 = join(ROOT, 'scripts', 'install-startup.ps1');
 const UNINSTALL_PS1 = join(ROOT, 'scripts', 'uninstall-startup.ps1');
 const DESKTOP_LINK_NAME = '启动流量面板.lnk';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 function runPS(script, args, options = {}) {
   return spawnSync(
     'powershell.exe',
     ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...args],
     { encoding: 'utf8', windowsHide: true, timeout: 40000, ...options },
   );
-}
-
-function runAsync(command, args, options = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk.toString('utf8');
-    });
-    child.on('error', reject);
-    child.on('close', (status) => resolve({ status, stdout, stderr }));
-  });
-}
-
-async function waitFor(fn, timeout = 5000, label = 'waitFor') {
-  const started = Date.now();
-  for (;;) {
-    const value = await fn();
-    if (value) return value;
-    if (Date.now() - started > timeout) throw new Error(`${label} timeout`);
-    await sleep(80);
-  }
 }
 
 function writeFakeHiddenScript(file, markerFile, label) {
@@ -260,6 +233,83 @@ async function testLauncher() {
       console.log('  ✓ 陈旧 PID 文件：视为未运行并重新隐藏拉起看护与托盘');
     }
 
+    // 3a. 仅托盘退出（看护存活）：只拉起托盘，不重复拉起看护
+    {
+      const env = prepareRoot('tray-exited');
+      tempDirs.push(env.root);
+      const trayOff = join(env.dataDir, 'tray.off');
+      writeFileSync(trayOff, 'exited', 'utf8');
+      writeFileSync(join(env.dataDir, 'watcher.pid'), String(process.pid), 'utf8');
+      const panel = await startFakePanel();
+      panels.push(panel);
+
+      const res = await runLauncher(env, panel.url, ['-WaitTimeoutSec', '5', '-EdgePath', join(env.root, 'missing-edge.exe')]);
+      assert.equal(res.status, 0, `仅托盘退出场景启动器应成功退出: stdout=${res.stdout} stderr=${res.stderr}`);
+      assert.equal(existsSync(trayOff), false, '仅托盘退出时也应清除 data/tray.off');
+      await waitFor(() => existsSync(env.trayMarker), 5000, 'tray restarted');
+      await sleep(400);
+      assert.equal(existsSync(env.watcherMarker), false, '看护存活时不应重复拉起看护');
+      const log = readLog(env);
+      assert.match(log, /看护已在运行/, '日志应说明看护已在运行');
+      assert.match(log, /已隐藏启动托盘/, '日志应说明仅拉起托盘');
+      const applyReq = panel.received.find((r) => r.method === 'POST' && r.url === '/api/proxy');
+      assert.ok(applyReq, '仅拉起托盘后也应调用系统代理 apply');
+      console.log('  ✓ 仅托盘退出（看护存活）：只清 tray.off 并拉起托盘，不重复拉起看护');
+    }
+
+    // 3b. 仅看护停止（托盘存活、面板正常）：只拉起看护，不重复拉起托盘
+    {
+      const env = prepareRoot('watcher-stopped');
+      tempDirs.push(env.root);
+      writeFileSync(join(env.dataDir, 'watcher.pid'), '99999999', 'utf8');
+      writeFileSync(join(env.dataDir, 'tray.pid'), String(process.pid), 'utf8');
+      const panel = await startFakePanel();
+      panels.push(panel);
+
+      const res = await runLauncher(env, panel.url, ['-WaitTimeoutSec', '5', '-EdgePath', join(env.root, 'missing-edge.exe')]);
+      assert.equal(res.status, 0, `仅看护停止场景启动器应成功退出: stdout=${res.stdout} stderr=${res.stderr}`);
+      await waitFor(() => existsSync(env.watcherMarker), 5000, 'watcher restarted');
+      await sleep(400);
+      assert.equal(existsSync(env.trayMarker), false, '托盘存活时不应重复拉起托盘');
+      const log = readLog(env);
+      assert.match(log, /已隐藏启动看护/, '日志应说明拉起看护');
+      assert.match(log, /托盘已在运行/, '日志应说明托盘已在运行');
+      assert.ok(
+        panel.received.some((r) => r.method === 'POST' && r.url === '/api/proxy'),
+        '拉起看护且面板正常后也应调用系统代理 apply',
+      );
+      console.log('  ✓ 仅看护停止（托盘存活）：只拉起看护，不重复拉起托盘');
+    }
+
+    // 3c. 面板被杀（看护/托盘存活，watcher 重启面板期间先不健康后恢复）：等待就绪且不重复拉起
+    {
+      const env = prepareRoot('panel-killed');
+      tempDirs.push(env.root);
+      writeFileSync(join(env.dataDir, 'watcher.pid'), String(process.pid), 'utf8');
+      writeFileSync(join(env.dataDir, 'tray.pid'), String(process.pid), 'utf8');
+      const panel = await startFakePanel({ healthFailures: 3 });
+      panels.push(panel);
+
+      const res = await runLauncher(env, panel.url, [
+        '-WaitTimeoutSec', '6',
+        '-EdgePath', join(env.root, 'missing-edge.exe'),
+      ]);
+      assert.equal(res.status, 0, `面板被杀恢复场景启动器应成功退出: stdout=${res.stdout} stderr=${res.stderr}`);
+      await sleep(400);
+      assert.equal(existsSync(env.watcherMarker), false, '看护存活时不应重复拉起看护');
+      assert.equal(existsSync(env.trayMarker), false, '托盘存活时不应重复拉起托盘');
+      assert.ok(panel.getHealthCount() >= 4, `面板恢复前应重试健康检查（实际 ${panel.getHealthCount()} 次）`);
+      const applyReq = panel.received.find((r) => r.method === 'POST' && r.url === '/api/proxy');
+      assert.ok(applyReq, '面板恢复就绪后应调用系统代理 apply');
+      const log = readLog(env);
+      assert.match(log, /看护已在运行/, '日志应说明看护已在运行');
+      assert.match(log, /托盘已在运行/, '日志应说明托盘已在运行');
+      assert.match(log, /面板已就绪/, '日志应说明等到面板恢复就绪');
+      assert.match(log, /系统代理 ensure\/apply 完成/, '面板恢复后应完成系统代理 apply');
+      assert.doesNotMatch(log, /已隐藏启动(看护|托盘)/, '面板被杀但看护/托盘存活时不应重复拉起');
+      console.log('  ✓ 面板被杀（看护/托盘存活）：轮询等待面板恢复就绪后 apply，不重复拉起看护/托盘');
+    }
+
     // 4. 面板未就绪超时：非零退出、记录可理解日志、不调用 apply、不打开面板
     {
       const env = prepareRoot('timeout');
@@ -318,8 +368,12 @@ async function testLauncher() {
       assert.match(ps1, /tray\.off/, '启动器应清除 tray.off');
       assert.match(ps1, /\/api\/health/, '启动器应轮询 /api/health');
       assert.match(ps1, /\/api\/proxy/, '启动器应调用 /api/proxy');
-      assert.match(ps1, /--app=/, '启动器应优先使用 Edge --app 独立窗口');
-      console.log('  ✓ 静态检查：隐藏包装与启动器关键行为完整');
+      assert.match(ps1, /ui-common\.ps1/, '启动器应复用共享 UI 辅助脚本（Edge 查找/--app 参数）');
+      assert.match(ps1, /Get-EdgeAppArgs/, '启动器应通过共享辅助生成 Edge --app 参数');
+      const uiCommon = readFileSync(join(ROOT, 'scripts', 'ui-common.ps1'), 'utf8');
+      assert.match(uiCommon, /--app=/, '共享 UI 辅助应包含 Edge --app 独立窗口参数');
+      assert.match(uiCommon, /v2rayn-traffic\\panel-profile/, '共享 UI 辅助应集中定义专用 panel profile');
+      console.log('  ✓ 静态检查：隐藏包装、启动器与共享 UI 辅助关键行为完整');
     }
   } finally {
     for (const panel of panels) await panel.close().catch(() => {});

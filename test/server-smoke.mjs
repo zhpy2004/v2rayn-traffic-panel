@@ -16,12 +16,12 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openStore } from '../src/store.js';
 import { writeSettings } from '../src/settings.js';
+import { sleep, waitFor } from './helpers.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const FAKE_IO = pathToFileURL(join(ROOT, 'test', 'fake-system-proxy-io.mjs')).href;
 const CLAUDE_DEFAULTS = ['anthropic.com', 'claude.ai', 'claude.com', 'claudeusercontent.com', 'claudemcpcontent.com'];
 const UPSTREAM = '127.0.0.1:10808';
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function getFreePort(exclude = []) {
   for (;;) {
@@ -47,16 +47,6 @@ async function getJson(url, options) {
   const res = await fetch(url, options);
   const data = await res.json().catch(() => null);
   return { status: res.status, data };
-}
-
-async function waitFor(fn, timeout = 6000, label = 'waitFor') {
-  const started = Date.now();
-  for (;;) {
-    const value = await fn();
-    if (value) return value;
-    if (Date.now() - started > timeout) throw new Error(`${label} timeout`);
-    await sleep(120);
-  }
 }
 
 function writeFakeState(file, proxy) {
@@ -423,6 +413,8 @@ async function startPanel({
     TRAFFIC_PID_FILE: pidFile,
     TRAFFIC_SAFE_MODE: safeMode ? '1' : '0',
     TRAFFIC_OPEN: '0',
+    // 隔离真实 V2RayN：跳过 exe/路由/进程探测，避免非安全模式冒烟读取宿主安装或运行 tasklist/PowerShell
+    TRAFFIC_V2RAYN_DETECT: '0',
     GEOSITE_PATH: geositeFile,
     TRAFFIC_FAKE_PROXY_STATE: stateFile,
     TRAFFIC_FAKE_PROXY_BACKUP_FILE: backupFile,
@@ -619,8 +611,12 @@ async function main() {
       assert.match(tray, /\$miEmergency\.Enabled\s*=\s*\$true/, '面板运行时应急项应启用');
       assert.match(tray, /面板未运行/, '面板未运行时托盘应给出安全提示');
       assert.match(tray, /api\/settings/, '托盘应急项应调用设置接口');
-      assert.match(tray, /emergencyDirect\s*=\s*\$next/, '托盘点击应 POST emergencyDirect 开关值');
-      console.log('  ✓ 托盘脚本静态检查：应急直连菜单项、状态同步/勾选、面板未运行禁用降级与设置接口调用');
+      assert.match(tray, /ui-common\.ps1/, '托盘应复用共享 UI 辅助脚本（Edge 查找/--app 参数）');
+      assert.match(tray, /Get-EdgeAppArgs/, '托盘打开窗口应通过共享辅助生成 Edge --app 参数');
+      assert.match(tray, /Invoke-PanelSettingToggle\s+-Name\s+'emergencyDirect'/, '托盘应急项应通过共享开关辅助 POST emergencyDirect');
+      assert.match(tray, /Invoke-PanelSettingToggle\s+-Name\s+'ballEnabled'/, '托盘悬浮球开关应复用同一辅助函数');
+      assert.match(tray, /切换失败/, '托盘切换失败应提示错误而不是误报成功');
+      console.log('  ✓ 托盘脚本静态检查：应急直连菜单项、状态同步/勾选、面板未运行禁用降级、共享开关/窗口辅助与设置接口调用');
     }
 
     // --- 安全模式禁用所有系统代理操作，且不触碰注入的系统代理适配 ---
@@ -986,6 +982,8 @@ async function main() {
         const overviewOn = await getJson(`${inst.base}/api/overview`);
         assert.equal(overviewOn.data.settings.emergencyDirect, true);
         assert.equal(overviewOn.data.status.emergencyDirect, true);
+        assert.equal(overviewOn.data.status.v2rayN, false, '非安全模式冒烟应隔离真实 V2RayN（TRAFFIC_V2RAYN_DETECT=0）');
+        assert.equal(overviewOn.data.status.routingMode, '', 'V2RayN 路由读取应已隔离，不读取宿主 guiNDB.db');
         const cursorOn = await getJson(`${inst.base}/api/route?host=cursor.sh`);
         assert.equal(cursorOn.data.route, 'direct', '非安全模式应急下普通 host 应判直连');
         assert.equal(cursorOn.data.emergencyDirect, true);
@@ -1024,6 +1022,47 @@ async function main() {
         assert.equal(cursorOff.data.route, 'proxy', '关闭应急后恢复正常分流');
         assert.equal(cursorOff.data.emergencyDirect, false);
         console.log('  ✓ 关闭应急直连：恢复分流，不还原/不关闭系统代理、不停中继');
+      }
+
+      // 开启应急但 ensure 系统代理失败：不得返回成功；设置回滚、路由保持普通模式
+      {
+        const before = readFakeState(inst.stateFile);
+        before.failNext = true;
+        before.ops = [];
+        const proxyBefore = { ...before.proxy };
+        writeFileSync(inst.stateFile, JSON.stringify(before, null, 2), 'utf8');
+        const failed = await getJson(`${inst.base}/api/settings`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ emergencyDirect: true }),
+        });
+        assert.equal(failed.status, 500, `ensure 失败时开启应急应返回 500，实际 ${failed.status}`);
+        assert.equal(failed.data?.ok, false, 'ensure 失败时 /api/settings 不应返回 ok=true');
+        assert.match(failed.data?.error ?? '', /开启应急直连失败/, '错误信息应明确说明开启应急失败');
+        assert.match(failed.data?.error ?? '', /simulated system proxy failure/);
+        const settingsAfterFail = await getJson(`${inst.base}/api/settings`);
+        assert.equal(
+          settingsAfterFail.data.settings.emergencyDirect,
+          false,
+          'ensure 失败后 emergencyDirect 不得持久化为 true',
+        );
+        const routeAfterFail = await getJson(`${inst.base}/api/route?host=cursor.sh`);
+        assert.equal(routeAfterFail.data.route, 'proxy', 'ensure 失败后路由应恢复普通模式');
+        assert.equal(routeAfterFail.data.emergencyDirect, false);
+        const stateAfterFail = readFakeState(inst.stateFile);
+        assert.equal(stateAfterFail.failNext ?? null, null, '失败注入应被消耗');
+        assert.deepEqual(stateAfterFail.proxy, proxyBefore, 'ensure 首个写操作失败时不应改写系统代理');
+        assert.equal(
+          stateAfterFail.ops.filter((o) => o.op === 'backup-write').length,
+          0,
+          'ensure 失败不应重写备份',
+        );
+        assert.deepEqual(
+          JSON.parse(readFileSync(inst.backupFile, 'utf8')),
+          original,
+          'ensure 失败不应覆盖原值备份',
+        );
+        console.log('  ✓ 开启应急 ensure 失败：返回 500、设置回滚、路由保持普通模式（不假报成功）');
       }
 
       // /api/shutdown 不还原系统代理、不清理备份/PID 标记

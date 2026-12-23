@@ -2,6 +2,7 @@
 # V2RayN 流量面板托盘：常驻通知区域，左键打开独立窗口，右键菜单。
 # 由登录启动项拉起，无控制台窗口运行。
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ui-common.ps1')
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
@@ -122,31 +123,42 @@ function Update-Status {
     }
 }
 
-function Open-AppWindow {
-    $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-    if (-not (Test-Path $edge)) { $edge = 'C:\Program Files\Microsoft\Edge\Application\msedge.exe' }
+function Open-PanelPage([string]$url, [string]$windowSize) {
     # 专用 profile：不加载任何浏览器扩展，面板页面不会被注入悬浮球/拦截脚本
-    $profileDir = Join-Path $env:LOCALAPPDATA 'v2rayn-traffic\panel-profile'
-    if (Test-Path $edge) {
-        Start-Process -FilePath $edge -ArgumentList "--app=$panelUrl --user-data-dir=`"$profileDir`" --no-first-run --no-default-browser-check --window-size=1280,900"
+    $edge = Find-EdgePath
+    $profileDir = Get-PanelProfileDir
+    if ($edge) {
+        Start-Process -FilePath $edge -ArgumentList (Get-EdgeAppArgs -Url $url -ProfileDir $profileDir -WindowSize $windowSize)
     } else {
-        Start-Process $panelUrl
+        Start-Process $url
     }
 }
+
+function Open-AppWindow { Open-PanelPage $panelUrl '1280,900' }
 
 function Show-OfflineBalloon {
     $notify.ShowBalloonTip(4000, 'V2RayN 流量面板', '面板没在运行。先打开 V2RayN，看护进程会自动把它拉起来。', [System.Windows.Forms.ToolTipIcon]::Info)
 }
 
-function Open-Settings {
-    $edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-    if (-not (Test-Path $edge)) { $edge = 'C:\Program Files\Microsoft\Edge\Application\msedge.exe' }
-    $profileDir = Join-Path $env:LOCALAPPDATA 'v2rayn-traffic\panel-profile'
-    $url = $panelUrl + 'settings.html'
-    if (Test-Path $edge) {
-        Start-Process -FilePath $edge -ArgumentList "--app=$url --user-data-dir=`"$profileDir`" --no-first-run --no-default-browser-check --window-size=900,720"
-    } else {
-        Start-Process $url
+function Open-Settings { Open-PanelPage ($panelUrl + 'settings.html') '900,720' }
+
+function Invoke-PanelSettingToggle {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Label
+    )
+    if (-not (Update-Status)) { Show-OfflineBalloon; return }
+    try {
+        $cur = Invoke-RestMethod -Uri ($panelUrl + 'api/settings') -TimeoutSec 2
+        $next = -not [bool]$cur.settings.$Name
+        $patch = @{}
+        $patch[$Name] = $next
+        $body = $patch | ConvertTo-Json -Compress
+        Invoke-RestMethod -Method Post -Uri ($panelUrl + 'api/settings') -ContentType 'application/json' -Body $body -TimeoutSec 3 | Out-Null
+        [void](Update-Status)
+    } catch {
+        $notify.ShowBalloonTip(4000, $Label, '切换失败：' + $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+        [void](Update-Status)
     }
 }
 
@@ -165,32 +177,9 @@ $miSettings.add_Click({
     Open-Settings
 })
 
-$miEmergency.add_Click({
-    if (-not (Update-Status)) { Show-OfflineBalloon; return }
-    try {
-        $cur = Invoke-RestMethod -Uri ($panelUrl + 'api/settings') -TimeoutSec 2
-        $next = -not [bool]$cur.settings.emergencyDirect
-        $body = @{ emergencyDirect = $next } | ConvertTo-Json -Compress
-        Invoke-RestMethod -Method Post -Uri ($panelUrl + 'api/settings') -ContentType 'application/json' -Body $body -TimeoutSec 3 | Out-Null
-        [void](Update-Status)
-    } catch {
-        $notify.ShowBalloonTip(4000, '应急直连', '切换失败：' + $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
-        [void](Update-Status)
-    }
-})
+$miEmergency.add_Click({ Invoke-PanelSettingToggle -Name 'emergencyDirect' -Label '应急直连' })
 
-$miBall.add_Click({
-    if (-not (Update-Status)) { Show-OfflineBalloon; return }
-    try {
-        $cur = Invoke-RestMethod -Uri ($panelUrl + 'api/settings') -TimeoutSec 2
-        $next = -not [bool]$cur.settings.ballEnabled
-        $body = @{ ballEnabled = $next } | ConvertTo-Json -Compress
-        Invoke-RestMethod -Method Post -Uri ($panelUrl + 'api/settings') -ContentType 'application/json' -Body $body -TimeoutSec 3 | Out-Null
-        [void](Update-Status)
-    } catch {
-        $notify.ShowBalloonTip(4000, '悬浮球', '切换失败：' + $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
-    }
-})
+$miBall.add_Click({ Invoke-PanelSettingToggle -Name 'ballEnabled' -Label '悬浮球' })
 
 $miData.add_Click({
     $dir = Join-Path $root 'data'

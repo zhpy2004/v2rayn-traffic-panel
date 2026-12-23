@@ -17,6 +17,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'ui-common.ps1')
 
 $dataDir = Join-Path $Root 'data'
 $logFile = Join-Path $dataDir 'launcher.log'
@@ -61,21 +62,6 @@ function Test-PidFileAlive([string]$pidFile) {
 function Start-HiddenScript([string]$vbsPath) {
     $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
     Start-Process -FilePath $wscript -ArgumentList ('"' + $vbsPath + '"') -WorkingDirectory $Root -WindowStyle Hidden | Out-Null
-}
-
-function Resolve-EdgePath {
-    if ($EdgePath) {
-        if (Test-Path -LiteralPath $EdgePath) { return $EdgePath }
-        return ''
-    }
-    $candidates = @(
-        'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
-        'C:\Program Files\Microsoft\Edge\Application\msedge.exe'
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
-    }
-    return ''
 }
 
 function Invoke-PanelHealth([string]$url) {
@@ -181,14 +167,10 @@ try {
 
     # 6. 打开面板页面：优先 Edge --app 独立窗口（专用 profile），失败/缺失回退默认浏览器
     $url = "$base/"
-    $edge = Resolve-EdgePath
-    $profile = if ($ProfileDir) {
-        $ProfileDir
-    } else {
-        Join-Path $env:LOCALAPPDATA 'v2rayn-traffic\panel-profile'
-    }
+    $edge = Find-EdgePath -Preferred $EdgePath
+    $profile = if ($ProfileDir) { $ProfileDir } else { Get-PanelProfileDir }
     if ($edge) {
-        $argLine = "--app=$url --user-data-dir=`"$profile`" --no-first-run --no-default-browser-check --window-size=1280,900"
+        $argLine = Get-EdgeAppArgs -Url $url -ProfileDir $profile -WindowSize '1280,900'
         Write-LauncherLog "打开面板（Edge 独立窗口）：$edge $argLine"
         if (-not $NoOpen) {
             try {

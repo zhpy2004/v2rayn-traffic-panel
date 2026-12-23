@@ -146,10 +146,10 @@ export class Router {
   }
 
   /**
-   * 按 host 判断直连失败时是否允许回退代理：
+   * 直连失败时是否允许回退代理（无 host 差异）：
    * 应急直连模式下所有直连都不得回退 V2RayN（避免卡在坏节点上）；普通模式保持允许。
    */
-  allowsDirectFallback(_host) {
+  allowsDirectFallback() {
     return !this.emergencyDirect;
   }
 

@@ -4,15 +4,16 @@
 #   3. stop tray
 #   4. stop panel via /api/shutdown (non-uninstall shutdown keeps system proxy)
 #   5. restore system proxy from backup, clear SQLite marker and backup file
-# Parameters allow offline tests to use temp dirs / fake panel port and avoid
-# touching real processes or the real registry.
+# Parameters allow offline tests to use temp dirs / fake panel port / fake stop
+# scripts and avoid touching real processes or the real registry.
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [string]$StartupDir = [Environment]::GetFolderPath('Startup'),
     [string]$DesktopDir = [Environment]::GetFolderPath('Desktop'),
     [string]$PanelUrl = 'http://127.0.0.1:8787',
     [switch]$SkipRegistry,
-    [switch]$SkipProcessStop
+    [string]$StopWatcherScript = (Join-Path $PSScriptRoot 'stop-watcher.ps1'),
+    [string]$StopTrayScript = (Join-Path $PSScriptRoot 'stop-tray.ps1')
 )
 $ErrorActionPreference = 'Stop'
 
@@ -22,17 +23,17 @@ Write-Host 'Step 1/5: Removing logon autostart entries and desktop shortcut...'
 & (Join-Path $PSScriptRoot 'uninstall-startup.ps1') -StartupDir $StartupDir -DesktopDir $DesktopDir
 
 Write-Host 'Step 2/5: Stopping the background watcher...'
-if ($SkipProcessStop) {
-    Write-Host 'SkipProcessStop: skipping watcher process stop.'
-} else {
-    & (Join-Path $PSScriptRoot 'stop-watcher.ps1')
+& $StopWatcherScript
+if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+    Write-Error "Watcher stop script failed with exit code $LASTEXITCODE"
+    exit $LASTEXITCODE
 }
 
 Write-Host 'Step 3/5: Stopping the tray icon...'
-if ($SkipProcessStop) {
-    Write-Host 'SkipProcessStop: skipping tray process stop.'
-} else {
-    & (Join-Path $PSScriptRoot 'stop-tray.ps1')
+& $StopTrayScript
+if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+    Write-Error "Tray stop script failed with exit code $LASTEXITCODE"
+    exit $LASTEXITCODE
 }
 
 Write-Host 'Step 4/5: Stopping the panel (system proxy is kept until step 5)...'
