@@ -34,6 +34,7 @@ const relay = new TrafficRelay({
   decideRoute: (host) => router.decide(host),
   failOpen: (host) => router.canFailOpen(host),
   failOpenReason: (host) => router.failOpenDecision(host).reason,
+  directFallback: (host) => router.allowsDirectFallback(host),
   probeUpstream: () => probeUpstream({ timeout: 500 }),
 });
 
@@ -217,11 +218,13 @@ async function buildOverview() {
   const reachable = live.upstream;
   const v2rayN = live.v2rayN;
   const relayTarget = `127.0.0.1:${config.relayPort}`;
+  const settings = readSettings(store);
 
   return {
     now: Date.now(),
     startedAt,
     status: {
+      emergencyDirect: settings.emergencyDirect,
       relay: {
         running: relay.running,
         port: config.relayPort,
@@ -253,8 +256,8 @@ async function buildOverview() {
     topMonth: store.top(month, 60),
     topToday: store.top(today, 60),
     recent: store.recent(40),
-    settings: readSettings(store),
-    alerts: computeAlerts(readSettings(store), {
+    settings,
+    alerts: computeAlerts(settings, {
       monthTotal: monthTotals.up + monthTotals.down,
       todayTotal: todayTotals.up + todayTotals.down,
     }),
@@ -348,6 +351,8 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
         route: router.decide(host),
         failClosed: router.isFailClosed(host),
         failOpenAllowed: router.canFailOpen(host),
+        emergencyDirect: router.isEmergencyDirect(),
+        directFallbackAllowed: router.allowsDirectFallback(host),
         routing: { ...router.status(), geositePath: geositeResolved },
       });
     }
@@ -373,6 +378,15 @@ const server = http.createServer(async (req, res) => {  const url = new URL(req.
           hasCapturedProxy(store)
         ) {
           await serializeProxyOp(() => updateProxyOverride(store, effectiveBypass(settings))).catch(() => {});
+        }
+        // 开启应急直连时幂等确保系统代理指向面板 10810（首次捕获原值，已有备份只 apply 不覆盖）
+        if (!config.safeMode && body.emergencyDirect === true) {
+          try {
+            await ensureCurrentProxy();
+            broadcast('status', { proxy: 'captured' });
+          } catch (err) {
+            console.error(`[proxy] 开启应急直连时确保系统代理失败：${err.message}`);
+          }
         }
         broadcast('settings', settings);
         return json(res, { ok: true, settings, routing: { ...routingStatus, geositePath: geositeResolved } });

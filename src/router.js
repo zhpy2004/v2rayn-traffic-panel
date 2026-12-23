@@ -2,12 +2,13 @@
  * 面板内分流：决定一条连接是「直连」还是「交给 V2RayN 走节点」。
  *
  * 优先级（与 V2RayN 的写法习惯一致）：
- *   0. failClosedDomains（绝不直连，始终走代理，不受分流总开关与全局 failOpen 影响）
- *   1. proxyDomains（显式走代理，如 anthropic / cursor）
- *   2. directDomains（显式直连，如微软系）
- *   3. proxyCategories（geosite 分类，如 google）
- *   4. directCategories（geosite 分类，如 cn / private）
- *   5. 默认走代理
+ *   0. failClosedDomains（绝不直连，始终走代理，不受分流总开关、应急模式与全局 failOpen 影响）
+ *   1. emergencyDirect（应急直连：除保护域名外一律直连，直连失败不回退代理）
+ *   2. proxyDomains（显式走代理，如 anthropic / cursor）
+ *   3. directDomains（显式直连，如微软系）
+ *   4. proxyCategories（geosite 分类，如 google）
+ *   5. directCategories（geosite 分类，如 cn / private）
+ *   6. 默认走代理
  */
 import { statSync } from 'node:fs';
 import { loadGeosite, buildMatcher } from './geo.js';
@@ -57,6 +58,7 @@ export function matchDomainList(list, host) {
 export class Router {
   constructor() {
     this.settings = null;
+    this.emergencyDirect = false;
     this.failClosedDomains = [...DEFAULT_FAIL_CLOSED];
     this.directMatcher = null;
     this.proxyMatcher = null;
@@ -69,6 +71,7 @@ export class Router {
   configure(settings) {
     const routing = settings?.routing ?? {};
     this.settings = routing;
+    this.emergencyDirect = settings?.emergencyDirect === true;
     this.failClosedDomains = normalizeFailClosedDomains(routing.failClosedDomains);
     this.error = null;
 
@@ -105,9 +108,15 @@ export class Router {
     return matchDomainList(this.failClosedDomains, host);
   }
 
+  /** 是否处于应急直连模式 */
+  isEmergencyDirect() {
+    return this.emergencyDirect;
+  }
+
   decide(host) {
     const h = normalizeHost(host);
     if (this.isFailClosed(h)) return 'proxy';
+    if (this.emergencyDirect) return 'direct';
 
     const routing = this.settings;
     if (!routing || !routing.enabled) return 'proxy';
@@ -136,9 +145,18 @@ export class Router {
     return this.failOpenDecision(host).allowed;
   }
 
+  /**
+   * 按 host 判断直连失败时是否允许回退代理：
+   * 应急直连模式下所有直连都不得回退 V2RayN（避免卡在坏节点上）；普通模式保持允许。
+   */
+  allowsDirectFallback(_host) {
+    return !this.emergencyDirect;
+  }
+
   status() {
     return {
       enabled: Boolean(this.settings?.enabled),
+      emergencyDirect: this.emergencyDirect,
       file: this.file,
       error: this.error,
       loaded: Boolean(this.directMatcher || this.proxyMatcher),

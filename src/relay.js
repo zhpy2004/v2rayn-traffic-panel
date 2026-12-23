@@ -239,7 +239,17 @@ function relayPipe(src, dst, onBytes) {
 }
 
 export class TrafficRelay extends EventEmitter {
-  constructor({ port, upstreamHost, upstreamPort, maxConnections = 512, decideRoute, failOpen, failOpenReason, probeUpstream }) {
+  constructor({
+    port,
+    upstreamHost,
+    upstreamPort,
+    maxConnections = 512,
+    decideRoute,
+    failOpen,
+    failOpenReason,
+    probeUpstream,
+    directFallback,
+  }) {
     super();
     this.port = port;
     this.upstreamHost = upstreamHost;
@@ -249,6 +259,7 @@ export class TrafficRelay extends EventEmitter {
     this.failOpen = typeof failOpen === 'function' ? failOpen : () => false;
     this.failOpenReason = typeof failOpenReason === 'function' ? failOpenReason : () => 'fail-open-disabled';
     this.probeUpstream = typeof probeUpstream === 'function' ? probeUpstream : async () => true;
+    this.directFallback = typeof directFallback === 'function' ? directFallback : () => true;
     this.server = null;
     this.running = false;
     this.active = 0;
@@ -356,7 +367,15 @@ export class TrafficRelay extends EventEmitter {
           });
       } catch (err) {
         if (route === 'direct') {
-          // 直连失败 → 退回代理
+          // 应急直连：直连失败直接返回错误，不回退 V2RayN（避免卡在坏节点上）
+          if (!this.directFallback(hs.host)) {
+            record.route = 'direct';
+            this.emit('debug', {
+              message: `direct failed for ${hs.host}: ${err.message}; proxy fallback disabled (emergency direct)`,
+            });
+            throw err;
+          }
+          // 普通模式：直连失败 → 退回代理
           this.emit('debug', { message: `direct failed for ${hs.host}: ${err.message}; fallback to proxy` });
           route = 'proxy';
           upstream = await socksConnectUpstream({

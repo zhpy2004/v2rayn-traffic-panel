@@ -69,6 +69,8 @@ $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $miOpen = $menu.Items.Add('打开面板（浏览器）')
 $miApp = $menu.Items.Add('独立窗口打开')
 $miSettings = $menu.Items.Add('设置…')
+$miEmergency = $menu.Items.Add('应急直连：读取中…')
+$miEmergency.Enabled = $false
 $miBall = $menu.Items.Add('隐藏悬浮球')
 $miStatus = $menu.Items.Add('状态：读取中…')
 $miStatus.Enabled = $false
@@ -92,7 +94,9 @@ function Update-Status {
         $o = Invoke-RestMethod -Uri ($panelUrl + 'api/overview') -TimeoutSec 2
         $month = [double]$o.month.up + [double]$o.month.down
         $today = [double]$o.today.up + [double]$o.today.down
-        if ($o.status.proxy.captured) { $state = '监控中' }
+        $emergencyOn = [bool]($o.settings -and $o.settings.emergencyDirect)
+        if ($emergencyOn) { $state = '应急直连' }
+        elseif ($o.status.proxy.captured) { $state = '监控中' }
         elseif ($o.status.relay.running) { $state = '待接管' }
         else { $state = '已停止' }
         $tip = "V2RayN 面板 · $state · 本月 $(Format-Bytes $month)"
@@ -101,12 +105,18 @@ function Update-Status {
         $notify.Icon = $iconOn
         $miStatus.Text = "本月 $(Format-Bytes $month) · 今日 $(Format-Bytes $today) · $($o.month.conns) 次"
         if ($o.settings -and $o.settings.ballEnabled) { $miBall.Text = '隐藏悬浮球' } else { $miBall.Text = '显示悬浮球' }
+        $miEmergency.Enabled = $true
+        $miEmergency.Checked = $emergencyOn
+        if ($emergencyOn) { $miEmergency.Text = '应急直连：已开启（点击关闭）' } else { $miEmergency.Text = '应急直连：已关闭（点击开启）' }
         $miApp.Enabled = $true
         return $true
     } catch {
         $notify.Text = 'V2RayN 面板 · 未运行'
         $notify.Icon = $iconOff
         $miStatus.Text = '面板未运行（V2RayN 没开时会跟着停）'
+        $miEmergency.Enabled = $false
+        $miEmergency.Checked = $false
+        $miEmergency.Text = '应急直连：面板未运行'
         $miApp.Enabled = $false
         return $false
     }
@@ -153,6 +163,20 @@ $miApp.add_Click({
 $miSettings.add_Click({
     if (-not (Update-Status)) { Show-OfflineBalloon; return }
     Open-Settings
+})
+
+$miEmergency.add_Click({
+    if (-not (Update-Status)) { Show-OfflineBalloon; return }
+    try {
+        $cur = Invoke-RestMethod -Uri ($panelUrl + 'api/settings') -TimeoutSec 2
+        $next = -not [bool]$cur.settings.emergencyDirect
+        $body = @{ emergencyDirect = $next } | ConvertTo-Json -Compress
+        Invoke-RestMethod -Method Post -Uri ($panelUrl + 'api/settings') -ContentType 'application/json' -Body $body -TimeoutSec 3 | Out-Null
+        [void](Update-Status)
+    } catch {
+        $notify.ShowBalloonTip(4000, '应急直连', '切换失败：' + $_.Exception.Message, [System.Windows.Forms.ToolTipIcon]::Warning)
+        [void](Update-Status)
+    }
 })
 
 $miBall.add_Click({
@@ -202,6 +226,7 @@ if ($Test) {
     Write-Host "TEST ok=$ok"
     Write-Host "TOOLTIP $($notify.Text)"
     Write-Host "STATUS  $($miStatus.Text)"
+    Write-Host "EMERGENCY $($miEmergency.Text) enabled=$($miEmergency.Enabled) checked=$($miEmergency.Checked)"
     $timer.Stop()
     $notify.Visible = $false
     $notify.Dispose()

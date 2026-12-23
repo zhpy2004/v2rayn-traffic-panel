@@ -64,6 +64,7 @@ export const DEFAULT_SETTINGS = {
   monthlyLimit: 0,
   bypassDomains: DEFAULT_BYPASS,
   routing: DEFAULT_ROUTING,
+  emergencyDirect: false,
 };
 
 const MAX_LIMIT = 10 * 1024 ** 4;
@@ -200,6 +201,7 @@ export function readSettings(store) {
       monthlyLimit: Number.isFinite(parsed.monthlyLimit) && parsed.monthlyLimit >= 0 ? parsed.monthlyLimit : 0,
       bypassDomains: normalizeDomainList(parsed.bypassDomains ?? DEFAULT_BYPASS),
       routing: normalizeRouting(parsed.routing ?? DEFAULT_ROUTING),
+      emergencyDirect: parsed.emergencyDirect === true,
     };
   } catch {
     return { ...DEFAULT_SETTINGS, ballAppearance: normalizeAppearance(DEFAULT_APPEARANCE), routing: normalizeRouting(DEFAULT_ROUTING) };
@@ -212,6 +214,11 @@ export function writeSettings(store, patch) {
   if (patch.ballEnabled !== undefined) {
     if (typeof patch.ballEnabled !== 'boolean') throw new Error('ballEnabled 必须是布尔值');
     next.ballEnabled = patch.ballEnabled;
+  }
+
+  if (patch.emergencyDirect !== undefined) {
+    if (typeof patch.emergencyDirect !== 'boolean') throw new Error('emergencyDirect 必须是布尔值');
+    next.emergencyDirect = patch.emergencyDirect;
   }
 
   if (patch.ballOpacity !== undefined) {

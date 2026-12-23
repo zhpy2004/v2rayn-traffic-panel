@@ -43,6 +43,7 @@ V2RayN 本地入站 127.0.0.1:10808
 - **直连例外**：只把「更新 + 网络探测」类域名写进系统代理跳过列表，登录/商店/Office 等一律走代理
 - **面板分流**：V2RayN 只当纯管道，面板按 geosite.dat 自己分流（国内直连/国外走节点），统计拆成代理与直连两本账
 - **绝不直连域名（fail-closed）**：默认保护 Claude 相关父域，命中即永远走代理，上游不可用时直接失败而不是回退直连
+- **应急直连**：VPS/节点故障时在首页顶部或托盘右键一键切换，所有非保护域名改为直连（绕过 V2RayN，直连失败不回退）；保护域名仍 fail-closed 绝不直连；开关持久化、仅手动开关
 - **设置页**：`/settings.html` 管理悬浮球开关、月/日上限与分流/保护域名
 - **一屏布局**：1280×900、1366×768、1920×1080 下都不用滚动即可看完（窗口过小才回退成可滚动）
 - **托盘**：蓝底 ¥ 图标，左键开面板，右键看本月流量、开数据目录
@@ -62,6 +63,7 @@ start-watch.cmd         :: 立即生效，不用重启/注销
 ```
 
 之后：登录 Windows → 看护在后台拉起面板并自动接管系统代理（不需要先开 V2RayN）→ 打开 V2RayN 后普通代理流量走节点；Claude 等保护域名始终经过面板且永不直连。
+VPS/节点故障时，用首页顶部的「开启应急直连」或托盘右键的「应急直连」一键恢复国内直连（保护域名仍 fail-closed，见下文）。
 面板地址：`http://127.0.0.1:8787`，通知区域会出现托盘图标。
 
 ### 方式二：手动
@@ -89,11 +91,12 @@ $env:TRAFFIC_OPEN=1            # 启动后自动开浏览器
 |---|---|
 | 左键单击 | Edge `--app` 打开面板独立窗口（无地址栏/标签页） |
 | 右键 → 打开面板（浏览器） | 默认浏览器打开 |
+| 右键 → 应急直连 | 显示当前开/关状态（勾选 + 文案），点击一键切换；面板未运行时禁用 |
 | 右键 → 状态行 | 本月 / 今日流量 + 连接次数，5 秒刷新 |
 | 右键 → 打开数据目录 | 打开 `data/` |
 | 右键 → 退出托盘 | 只关图标，统计不受影响，下次登录再出现 |
 
-蓝色 = 监控中，灰色 = 面板未运行。
+蓝色 = 监控中，灰色 = 面板未运行。托盘菜单每 5 秒从 `/api/overview` 同步应急直连状态；面板未运行时显示「应急直连：面板未运行」并禁用，不会抛错。
 
 ### 为什么独立窗口用了一个专用浏览器 profile
 
@@ -250,14 +253,38 @@ $env:TRAFFIC_OPEN=1            # 启动后自动开浏览器
 - 旧版本保存的设置里没有 `failClosedDomains` 字段时，升级后自动使用上面的默认保护列表；可在设置页增删，保存后写入设置 API 与 SQLite。
 - 国内直连（`cn`/`private` 分类、`directDomains`）与普通代理域名的 fail-open 行为保持不变（命中保护列表的域名除外）。
 
+### 应急直连（VPS/节点故障时一键直连）
+
+当 VPS/节点故障、但 V2RayN 进程还在或 `10808` 仍监听时，普通 fail-open 不会触发（本地上游端口可达但节点不通），
+所有经过系统代理的应用会卡在坏节点上。**应急直连**用于这种情况：
+
+- **入口**：首页顶部醒目的「开启应急直连」按钮（点击立即生效、不弹确认框）或托盘右键「应急直连」。
+  开启后首页显示红色/橙色警示横幅与胶囊（「应急直连已开启：非保护流量全部直连」）及状态提示，顶栏出现「应急直连」胶囊；
+  托盘菜单同步勾选与文案（`应急直连：已开启（点击关闭）` / `应急直连：已关闭（点击开启）`）。再次点击即可关闭。
+- **效果**：系统代理仍指向面板 `127.0.0.1:10810`（中继常开），所有**非保护域名**改为直连、绕过 V2RayN——
+  即使关闭「启用面板分流」或命中强制代理域名（`proxyDomains`）/代理分类（如 `google`）也直连；
+  直连失败直接报错（SOCKS5 失败 / HTTP CONNECT 502 / 普通 HTTP 连接关闭），**不会再回退 V2RayN**，避免继续卡在坏节点上。
+  这些连接记为 `route=direct`，代理流量统计不再增加。
+- **保护域名行为**：`failClosedDomains`（默认 Claude 相关父域）优先级最高。应急直连期间保护域名仍走代理并保持 fail-closed，
+  **绝不直连**；V2RayN/节点不可用时它们直接失败（记 `route=proxy`、0 字节），恢复后无需关闭应急直连即可继续经代理成功。
+- **实际预期**：国内站点正常访问；国外被墙站点在应急期间直连会失败/超时；通过环境变量把代理指向 `127.0.0.1:10810`
+  的命令行/Claude Code 等程序仍可使用（面板中继继续监听，直连流量照常可达）。
+- **持久化与恢复**：`emergencyDirect` 保存到 SQLite 设置，面板、看护、V2RayN 重启或系统重启后仍保持开启，直到用户手动关闭；
+  **不做任何自动探测或自动恢复**。关闭只恢复正常分流，不还原/不关闭系统代理、不停中继。
+  开启时还会幂等确保系统代理指向 `127.0.0.1:10810`（尚未接管则先备份原值，已有备份只 apply 不覆盖卸载备份）。
+- **API/调试**：`POST /api/settings` `{"emergencyDirect": true|false}` 是唯一切换入口（必须是布尔值，否则 400）；
+  `/api/route?host=` 响应包含 `emergencyDirect` 与 `directFallbackAllowed`；`/api/overview` 的 `settings`、`status`、`routing`
+  都暴露当前值。
+
 ### 规则优先级
 
-1. **绝不直连域名**（`failClosedDomains`，默认 Claude 相关父域）→ 始终代理，不允许 fail-open
-2. **强制代理域名**（`proxyDomains`，默认 anthropic / claude / cursor）
-3. **直连域名**（`directDomains`，默认只有更新与网络探测：windowsupdate / delivery.mp.microsoft.com / msedge.net / msftconnecttest / msftncsi）
-4. **强制代理分类**（`proxyCategories`，默认 `google`）
-5. **直连分类**（`directCategories`，默认 `cn`、`private`）
-6. 都不命中 → 走代理
+1. **绝不直连域名**（`failClosedDomains`，默认 Claude 相关父域）→ 始终代理，不允许 fail-open（应急直连期间也保持）
+2. **应急直连**（`emergencyDirect`，默认关闭）开启时 → 除保护域名外所有域名一律直连，且直连失败不回退代理
+3. **强制代理域名**（`proxyDomains`，默认 anthropic / claude / cursor）
+4. **直连域名**（`directDomains`，默认只有更新与网络探测：windowsupdate / delivery.mp.microsoft.com / msedge.net / msftconnecttest / msftncsi）
+5. **强制代理分类**（`proxyCategories`，默认 `google`）
+6. **直连分类**（`directCategories`，默认 `cn`、`private`）
+7. 都不命中 → 走代理
 
 国内域名来自 V2RayN 自带的 `geosite.dat`（`cn` 分类约 **9 万条**，`private` 约 100 条），
 不用手工维护，也不会塞进注册表。面板启动时自动从 V2RayN 安装目录的 `bin/geosite.dat` 读取；
@@ -282,13 +309,14 @@ $env:TRAFFIC_OPEN=1            # 启动后自动开浏览器
 ### 调试
 
 ```powershell
-curl "http://127.0.0.1:8787/api/route?host=claude.ai"       # route=proxy, failClosed=true, failOpenAllowed=false
-curl "http://127.0.0.1:8787/api/route?host=www.bing.com"    # proxy
+curl "http://127.0.0.1:8787/api/route?host=claude.ai"       # route=proxy, failClosed=true, failOpenAllowed=false, emergencyDirect=false/true
+curl "http://127.0.0.1:8787/api/route?host=www.bing.com"    # 普通模式 proxy；应急直连 direct
 curl "http://127.0.0.1:8787/api/route?host=www.baidu.com"   # direct
 ```
 
-`/api/settings` 的响应结构是 `{ ok, settings: { routing: { failClosedDomains: [...] }, ... } }`，保护域名列表在 **`settings.routing.failClosedDomains`**；
-`/api/overview` 同时在顶层返回 `routing.failClosedDomains`（以及 `settings.routing.failClosedDomains`）。两者都反映当前生效的保护域名列表。
+`/api/settings` 的响应结构是 `{ ok, settings: { emergencyDirect: false, routing: { failClosedDomains: [...] }, ... } }`，保护域名列表在 **`settings.routing.failClosedDomains`**；
+`/api/overview` 同时在顶层返回 `routing.failClosedDomains`（以及 `settings.routing.failClosedDomains`），并在 `settings.emergencyDirect`、`status.emergencyDirect`、`routing.emergencyDirect` 暴露应急直连状态。
+`/api/route` 还返回 `emergencyDirect` 与 `directFallbackAllowed`（应急模式下普通域名为 `false`，表示直连失败不会回退 V2RayN）。
 
 ## 命令行与其它程序：统一走 10810
 
@@ -298,8 +326,9 @@ curl "http://127.0.0.1:8787/api/route?host=www.baidu.com"   # direct
 |---|---|
 | V2RayN 在运行 | 按分流规则转发（命中代理的走节点，国内直连） |
 | V2RayN 没运行 | 普通代理域名**自动回退直连**（fail-open）；**绝不直连域名（默认 Claude 相关）直接失败**，不会直连；国内域名照常直连 |
+| 应急直连开启 | 除保护域名外全部**直连**（绕过 V2RayN，直连失败不回退）；保护域名仍走代理/fail-closed，绝不直连 |
 
-所以命令行、IDE、SDK 里的代理地址统一写成 `127.0.0.1:10810` 即可，不用跟着代理软件开关改。
+所以命令行、IDE、SDK 里的代理地址统一写成 `127.0.0.1:10810` 即可，不用跟着代理软件开关改；应急直连期间也照常可用。
 
 ### 一键设置命令行代理
 
@@ -352,6 +381,8 @@ Chrome、Edge、Electron 应用、很多 .NET 程序默认都读它。
 * **之后每次启动 / 看护检查**：只幂等 **apply**（重写 10810、`ProxyEnable=1`、合并绕过列表），不会覆盖已经保存的原值备份。
 * **守卫**：面板已接管（存在备份）后，V2RayN 若把系统代理改回 `127.0.0.1:10808`，面板每 8 秒检测并幂等重新 apply；
   未接管（无备份，如卸载后）、系统代理关闭或改成其他地址时不抢。
+* **应急直连**：开启时同样走幂等 ensure/apply 路径确保系统代理指向 `127.0.0.1:10810`（已有备份只 apply、不覆盖卸载备份）；
+  关闭应急直连只恢复正常分流，不还原/不关闭系统代理、不停中继。
 * **安全模式**：`TRAFFIC_SAFE_MODE=1` 跳过所有注册表/系统代理写入与自动接管（测试用）。
 * 不再需要额外的自动接管开关环境变量；面板启动自动接管是固定行为。
 
@@ -443,6 +474,16 @@ V2RayN 没启动/没连节点，或入站端口不是 10808（改 `TRAFFIC_UPSTR
 这是预期行为：看护仍让系统代理指向面板，Claude 相关域名在保护列表里，上游不可用时 fail-closed 直接失败（不会直连暴露真实 IP）；
 普通代理域名按 fail-open 回退直连，国内域名照常直连。启动 V2RayN 并连上节点即可恢复。
 
+**Q：V2RayN/VPS 挂了，10808 还开着或节点不通，怎么恢复国内上网？**
+在首页顶部点「开启应急直连」（或托盘右键 →「应急直连」）。开启后除 `failClosedDomains` 保护域名仍走代理且绝不直连外，
+其余流量全部直连、不再回退 V2RayN；国内站点可正常访问，被墙国外站点会直连失败/超时。
+开关会持久化，VPS 恢复后请手动关闭恢复原分流；不会自动探测/自动恢复。系统代理仍保持 `127.0.0.1:10810`，
+命令行把代理指向 10810 仍可用；关闭应急直连不会还原或关闭系统代理，也不会停止中继。
+
+**Q：应急直连开启时 Claude 还能用吗？**
+如果 V2RayN/节点正常，保护域名（默认 Claude 相关父域）仍走代理，可以正常使用；如果节点也不可用，
+保护域名会保持 fail-closed 直接失败，绝不会直连暴露真实 IP。V2RayN 恢复后无需关闭应急直连，保护域名会自动重新经代理成功。
+
 **Q：停掉看护/面板后上不了网？**
 这是常驻接管的预期行为：非卸载退出（`/api/shutdown`、Ctrl+C、停止看护/托盘）不会还原系统代理，
 系统代理仍指向已经停止的 `127.0.0.1:10810`。重新运行 `start-watch.cmd` 或 `start.cmd` 启动面板即可恢复；
@@ -490,11 +531,11 @@ v2rayn-traffic/
 │  ├─ systemproxy.js                WinINET 代理幂等 ensure/apply 与内部还原
 │  └─ config.js                     端口、路径、保留期
 ├─ public/                          前端（原生 JS + Canvas，无构建）
-│  ├─ index.html / app.js / style.css       仪表盘
+│  ├─ index.html / app.js / style.css       仪表盘（含应急直连开关/警示横幅）
 │  └─ settings.html / settings.js           设置页
 ├─ scripts/
 │  ├─ ball.ps1                      桌面悬浮球（可配置外观 / 边缘吸附）
-│  ├─ tray.ps1                      托盘图标与菜单
+│  ├─ tray.ps1                      托盘图标与菜单（含应急直连开关）
 │  ├─ *-hidden.vbs                  隐藏窗口启动器
 │  ├─ uninstall-panel.ps1           卸载编排（移除自启→停看护/托盘/面板→内部还原）
 │  └─ restore-proxy.ps1 / clear-proxy-marker.mjs / notify-proxy.ps1 / install-startup.ps1
@@ -506,12 +547,12 @@ v2rayn-traffic/
 ## 开发
 
 ```powershell
-npm run selftest    # 中转自检：SOCKS5 / HTTP CONNECT / HTTP 三条路径 + 字节计数 + fail-closed
+npm run selftest    # 中转自检：SOCKS5 / HTTP CONNECT / HTTP + 字节计数 + fail-closed + 应急直连路由/不回退
 node test/proxy-guard.mjs       # 系统代理重接管守卫（离线 fake）
 node test/watcher-control.mjs   # 看护系统代理策略与 apply 失败重试（离线 fake）
 node test/system-proxy-ensure.mjs   # 启动/看护幂等 ensure：首次备份、apply 不覆盖备份（离线 fake）
 node test/restore-proxy-marker.mjs  # 卸载内部还原与卸载顺序（临时目录/假面板，不碰真实注册表）
-node test/server-smoke.mjs      # 隔离面板冒烟：/api/route、设置页、启动自动接管与退出不还原（假适配/临时 DB/端口）
+node test/server-smoke.mjs      # 隔离面板冒烟：/api/route、设置页、应急直连开关（含无头 Edge 点击）、启动自动接管与退出不还原（假适配/临时 DB/端口）
 node test/seed-demo.mjs data/demo.db   # 造一批演示数据看界面
 ```
 

@@ -181,6 +181,52 @@ main {
 .spark { margin-top: auto; height: 40px; }
 .spark canvas { width: 100%; height: 40px; display: block; }
 
+/* 应急直连开关与警示横幅 */
+.emergency-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 8px 16px;
+  border-color: rgba(255, 199, 90, 0.22);
+  background: linear-gradient(180deg, rgba(255, 199, 90, 0.06), rgba(17, 23, 37, 0.92));
+}
+.emergency-bar.on {
+  border-color: rgba(255, 107, 107, 0.65);
+  background: linear-gradient(90deg, rgba(255, 107, 107, 0.22), rgba(255, 143, 92, 0.12) 60%, rgba(17, 23, 37, 0.92));
+  box-shadow: 0 0 0 1px rgba(255, 107, 107, 0.18), 0 12px 28px rgba(255, 107, 107, 0.12);
+}
+.emergency-info { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.emergency-title { font-size: 12.5px; font-weight: 650; white-space: nowrap; }
+.emergency-desc { font-size: 11.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.emergency-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 107, 107, 0.55);
+  background: rgba(255, 107, 107, 0.16);
+  color: #ffd9d4;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.emergency-pill::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  box-shadow: 0 0 0 3px rgba(255, 107, 107, 0.22);
+}
+.emergency-error { color: #ffd2d2; font-size: 11.5px; white-space: nowrap; }
+.emergency-btn { flex: 0 0 auto; font-weight: 600; }
+.emergency-btn:hover { border-color: rgba(255, 199, 90, 0.5); }
+.btn.danger { background: rgba(255, 107, 107, 0.16); border-color: rgba(255, 107, 107, 0.55); color: #ffd9d4; }
+.btn.danger:hover { background: rgba(255, 107, 107, 0.26); border-color: rgba(255, 107, 107, 0.75); }
+
 /* 控制条 */
 .controls {
   flex: 0 0 auto;
@@ -367,6 +413,8 @@ footer span { overflow: hidden; text-overflow: ellipsis; }
   body { overflow: auto; }
   main { display: block; padding-bottom: 16px; }
   .kpis, .content { grid-template-columns: 1fr; display: grid; }
+  .emergency-bar { flex-wrap: wrap; margin-top: 10px; }
+  .emergency-desc { white-space: normal; }
   .controls { flex-wrap: wrap; margin-top: 10px; }
   .hint { flex-basis: 100%; white-space: normal; }
   .content { margin-top: 10px; }

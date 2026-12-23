@@ -89,11 +89,43 @@ function setPill(role, text, level) {
   el.innerHTML = `<i></i>${text}`;
 }
 
+function isEmergencyDirect() {
+  const o = state.overview;
+  return Boolean(o?.settings?.emergencyDirect ?? o?.status?.emergencyDirect);
+}
+
+function renderEmergency() {
+  const on = isEmergencyDirect();
+  const bar = document.querySelector('#emergency-bar');
+  const btn = document.querySelector('#btn-emergency');
+  const pill = document.querySelector('#emergency-pill');
+  const desc = document.querySelector('#emergency-desc');
+  const statusPill = document.querySelector('.pill[data-role="emergency"]');
+  if (bar) bar.classList.toggle('on', on);
+  if (btn) {
+    btn.textContent = on ? '关闭应急直连' : '开启应急直连';
+    btn.classList.toggle('danger', on);
+    btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  }
+  if (pill) pill.hidden = !on;
+  if (desc) {
+    desc.textContent = on
+      ? '系统代理仍指向面板 10810；保护域名保持 fail-closed；境外站点直连失败/超时'
+      : 'VPS 故障时一键让非保护流量直连（保护域名仍走代理、绝不直连）';
+  }
+  if (statusPill) {
+    statusPill.hidden = !on;
+    if (on) setPill('emergency', '应急直连', 'bad');
+  }
+}
+
 function renderStatus() {
   const o = state.overview;
   if (!o) return;
   const { status } = o;
+  const emergency = isEmergencyDirect();
 
+  renderEmergency();
   setPill('relay', `中转 ${status.relay.running ? '运行中' : '已停止'}`, status.relay.running ? 'ok' : 'warn');
   setPill(
     'v2rayn',
@@ -124,7 +156,9 @@ function renderStatus() {
     : `未启用${status.proxy.server ? ` · 记录值 ${status.proxy.server}` : ''}`;
 
   let hint;
-  if (!status.proxy.captured) {
+  if (emergency) {
+    hint = '应急直连已开启：非保护流量全部直连（绕过 V2RayN，直连失败不自动回退），保护域名保持 fail-closed 不直连；系统代理仍指向面板 127.0.0.1:10810。';
+  } else if (!status.proxy.captured) {
     hint = '系统代理由面板启动时自动接管；当前尚未捕获，可尝试重启面板（仅卸载时会还原系统代理）。';
   } else if (!pointing) {
     hint = `系统代理当前指向 ${status.proxy.server || '(空)'}，看护/守卫会自动改回面板 127.0.0.1:10810；建议在 V2RayN 里选「不改变系统代理」。`;
@@ -410,6 +444,41 @@ function bindControls() {
     renderRank();
   });
 
+  const emergencyBtn = $('#btn-emergency');
+  if (emergencyBtn) {
+    emergencyBtn.addEventListener('click', async () => {
+      const next = !isEmergencyDirect();
+      const errEl = $('#emergency-error');
+      if (errEl) {
+        errEl.hidden = true;
+        errEl.textContent = '';
+      }
+      emergencyBtn.disabled = true;
+      try {
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ emergencyDirect: next }),
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) throw new Error(data?.error || `HTTP ${res.status}`);
+        await loadOverview();
+      } catch (err) {
+        if (errEl) {
+          errEl.hidden = false;
+          errEl.textContent = `切换应急直连失败：${err.message}`;
+        }
+        try {
+          await loadOverview();
+        } catch {
+          /* 保留当前视图；错误提示已显示 */
+        }
+      } finally {
+        emergencyBtn.disabled = false;
+      }
+    });
+  }
+
   window.addEventListener('resize', () => drawAll());
 
   // 容器尺寸变化（窗口拉伸、列表滚动条出现/消失）时重绘图表
@@ -443,6 +512,7 @@ function connectLive() {
     renderRecent();
   });
   es.addEventListener('status', () => loadOverview().catch(() => {}));
+  es.addEventListener('settings', () => loadOverview().catch(() => {}));
   es.onerror = () => {
     /* EventSource 自带重连 */
   };

@@ -18,6 +18,7 @@
     </div>
     <div class="pills" id="pills">
       <span class="pill" data-role="quota" hidden><i></i>额度</span>
+      <span class="pill" data-role="emergency" hidden><i></i>应急直连</span>
       <span class="pill" data-role="relay"><i></i>中转</span>
       <span class="pill" data-role="v2rayn"><i></i>V2RayN</span>
       <span class="pill" data-role="proxy"><i></i>系统代理</span>
@@ -26,6 +27,16 @@
   </header>
 
   <main>
+    <section class="emergency-bar card" id="emergency-bar">
+      <div class="emergency-info">
+        <strong class="emergency-title">应急直连</strong>
+        <span class="emergency-pill" id="emergency-pill" hidden>应急直连已开启：非保护流量全部直连</span>
+        <span class="muted emergency-desc" id="emergency-desc">VPS 故障时一键让非保护流量直连（保护域名仍走代理、绝不直连）</span>
+      </div>
+      <span class="emergency-error" id="emergency-error" role="alert" hidden></span>
+      <button class="btn emergency-btn" id="btn-emergency" type="button" aria-pressed="false">开启应急直连</button>
+    </section>
+
     <section class="kpis">
       <article class="card kpi wide">
         <div class="card-head">
