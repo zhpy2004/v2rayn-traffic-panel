@@ -1,5 +1,5 @@
 # Uninstall flow (internal, called by uninstall-autostart.cmd):
-#   1. remove logon autostart entries
+#   1. remove logon autostart entries and the desktop launcher shortcut
 #   2. stop watcher
 #   3. stop tray
 #   4. stop panel via /api/shutdown (non-uninstall shutdown keeps system proxy)
@@ -9,6 +9,7 @@
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
     [string]$StartupDir = [Environment]::GetFolderPath('Startup'),
+    [string]$DesktopDir = [Environment]::GetFolderPath('Desktop'),
     [string]$PanelUrl = 'http://127.0.0.1:8787',
     [switch]$SkipRegistry,
     [switch]$SkipProcessStop
@@ -17,8 +18,8 @@ $ErrorActionPreference = 'Stop'
 
 Write-Host 'Uninstalling traffic panel: remove autostart, stop background processes, restore system proxy.'
 
-Write-Host 'Step 1/5: Removing logon autostart entries...'
-& (Join-Path $PSScriptRoot 'uninstall-startup.ps1') -StartupDir $StartupDir
+Write-Host 'Step 1/5: Removing logon autostart entries and desktop shortcut...'
+& (Join-Path $PSScriptRoot 'uninstall-startup.ps1') -StartupDir $StartupDir -DesktopDir $DesktopDir
 
 Write-Host 'Step 2/5: Stopping the background watcher...'
 if ($SkipProcessStop) {

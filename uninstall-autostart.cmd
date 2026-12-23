@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo Removing logon autostart entries, stopping watcher/tray/panel, and restoring the system proxy...
+echo Removing logon autostart entries and desktop shortcut, stopping watcher/tray/panel, and restoring the system proxy...
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\uninstall-panel.ps1"
 if errorlevel 1 (
   echo.
